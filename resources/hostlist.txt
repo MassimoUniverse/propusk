@@ -1,0 +1,51 @@
+# Пропуск — список сайтов, к которым применяется обход блокировок.
+#
+#   [группа] стратегия test=адрес,адрес   — стратегия для доменов ниже;
+#                                           test= — по каким адресам «Подобрать» проверяет группу
+#   домен [стратегия] [ip=1.2.3.4,имя.хоста]
+#   [группа] via=socks5://логин:пароль@хост:порт  — не маскировать, а пустить через свой прокси
+#                                                    (для сайтов, заблокированных по IP)
+#
+# Домен покрывает и все поддомены. ip= — куда подключаться в первую очередь,
+# если собственные IP сервиса заблокированы (можно имя хоста — тогда возьмутся его IP).
+# Файл перечитывается на лету; «Подобрать» в меню переписывает стратегии групп сам.
+
+[youtube] fake_badseq_md5_splitkw_tlsreckw test=https://www.youtube.com/,https://redirector.googlevideo.com/generate_204,https://youtubei.googleapis.com/,https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg
+youtube.com
+youtu.be
+googlevideo.com
+ytimg.com
+ggpht.com
+youtube-nocookie.com
+youtubekids.com
+youtubei.googleapis.com
+youtube.googleapis.com
+yt3.googleusercontent.com
+play.google.com
+
+[blocked] fake_badseq_md5_splitkw_tlsreckw test=https://discord.com/,https://x.com/,https://rutracker.org/forum/index.php
+discord.com
+discord.gg
+discordapp.com
+discordapp.net
+discord.media
+x.com             ip=172.66.0.227,162.159.140.229
+twitter.com
+twimg.com
+t.co
+rutracker.org
+rutracker.cc
+linkedin.com
+licdn.com
+medium.com
+patreon.com
+
+[meta] fake_badseq_md5_splitkw_tlsreckw test=https://www.instagram.com/,https://www.facebook.com/
+facebook.com      ip=157.240.205.35,i.instagram.com
+fb.com
+fbcdn.net
+messenger.com
+instagram.com     ip=157.240.205.63,157.240.205.35,57.144.112.34,i.instagram.com
+cdninstagram.com
+whatsapp.com      ip=157.240.205.35,i.instagram.com
+whatsapp.net

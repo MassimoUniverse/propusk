@@ -1,0 +1,499 @@
+import Darwin
+import Foundation
+
+let engineVersion = "1.2.0"
+
+struct Config {
+    var listen = "127.0.0.1"
+    var port: UInt16 = 1080
+    var strategy = "fake_badseq_md5_splitkw_tlsreckw"
+    var hostlist: String? = nil
+    var all = false
+    var firstWait = 2.0
+    var connectTimeout = 4.0
+    var stateFile: String? = nil
+    var manageSystemProxy = false
+}
+
+// MARK: - stats
+
+final class Stats {
+    private let lock = NSLock()
+    let started = Date()
+    private(set) var conns = 0, active = 0, desync = 0, errors = 0
+    private var recent = [[String: Any]]()
+
+    func begin() { lock.lock(); conns += 1; active += 1; lock.unlock() }
+    func end() { lock.lock(); active -= 1; lock.unlock() }
+    func addDesync() { lock.lock(); desync += 1; lock.unlock() }
+    func addError() { lock.lock(); errors += 1; lock.unlock() }
+    func add(_ r: [String: Any]) {
+        lock.lock(); recent.append(r); if recent.count > 200 { recent.removeFirst(recent.count - 200) }; lock.unlock()
+    }
+    func snapshot(_ n: Int) -> [[String: Any]] { lock.lock(); defer { lock.unlock() }; return Array(recent.suffix(n)) }
+}
+
+// MARK: - system proxy (PAC) control, needs root
+
+final class SystemProxy {
+    let port: UInt16
+    let statePath: String?
+    private(set) var enabled = true
+    private let lock = NSLock()
+
+    init(port: UInt16, statePath: String?) {
+        self.port = port
+        self.statePath = statePath
+        if let p = statePath, let d = FileManager.default.contents(atPath: p),
+           let js = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           let e = js["enabled"] as? Bool {
+            enabled = e
+        }
+    }
+
+    private func run(_ args: [String]) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
+        p.arguments = args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        do { try p.run() } catch { return "" }
+        let d = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: d, as: UTF8.self)
+    }
+
+    /// Network services bound to a real interface (Wi-Fi, Ethernet, iPhone USB); skips VPN profiles.
+    func services() -> [String] {
+        var out = [String](), name: String? = nil
+        for line in run(["-listnetworkserviceorder"]).components(separatedBy: "\n") {
+            if line.hasPrefix("("), let r = line.range(of: ") "), line.first == "(" , line.dropFirst().first?.isNumber == true {
+                name = String(line[r.upperBound...])
+            } else if line.contains("Device: "), let n = name {
+                let dev = line.components(separatedBy: "Device: ").last?.trimmingCharacters(in: CharacterSet(charactersIn: ") ")) ?? ""
+                if !dev.isEmpty && !n.hasPrefix("*") { out.append(n) }
+                name = nil
+            }
+        }
+        return out
+    }
+
+    func pacURL(_ version: Int) -> String { "http://127.0.0.1:\(port)/proxy.pac?v=\(version)" }
+
+    /// Point every service at our PAC (only where it differs).
+    func apply(version: Int) {
+        lock.lock(); defer { lock.unlock() }
+        guard enabled else { return }
+        let url = pacURL(version)
+        for s in services() {
+            let cur = run(["-getautoproxyurl", s])
+            if cur.contains("URL: \(url)\n") && cur.contains("Enabled: Yes") { continue }
+            _ = run(["-setautoproxyurl", s, url])
+            Log.i("PAC on for \(s)")
+        }
+    }
+
+    func remove() {
+        lock.lock(); defer { lock.unlock() }
+        for s in services() where run(["-getautoproxyurl", s]).contains("127.0.0.1:\(port)/proxy.pac") {
+            _ = run(["-setautoproxystate", s, "off"])
+            Log.i("PAC off for \(s)")
+        }
+    }
+
+    func setEnabled(_ on: Bool, version: Int) {
+        lock.lock()
+        enabled = on
+        if let p = statePath {
+            let d = try? JSONSerialization.data(withJSONObject: ["enabled": on])
+            FileManager.default.createFile(atPath: p, contents: d)
+        }
+        lock.unlock()
+        if on { apply(version: version) } else { remove() }
+    }
+}
+
+// MARK: - server
+
+final class Server {
+    let cfg: Config
+    let inj = Injector()
+    let resolver = Resolver()
+    let hostlist: Hostlist
+    let defaultStrategy: Strategy
+    let stats = Stats()
+    let sys: SystemProxy?
+    private var dead = [String: Date]()
+    private let deadLock = NSLock()
+
+    init(_ cfg: Config) throws {
+        self.cfg = cfg
+        defaultStrategy = try Strategy(cfg.strategy)
+        hostlist = Hostlist(path: cfg.hostlist)
+        sys = cfg.manageSystemProxy ? SystemProxy(port: cfg.port, statePath: cfg.stateFile) : nil
+        hostlist.onChange = { [weak self] in
+            guard let self = self, let sys = self.sys else { return }
+            let v = self.hostlist.version
+            DispatchQueue.global().async { sys.apply(version: v) }
+        }
+    }
+
+    // ---- upstream connect with pinned IPs and a dead-IP cache ----
+    private func isDead(_ key: String) -> Bool {
+        deadLock.lock(); defer { deadLock.unlock() }
+        if let t = dead[key], t > Date() { return true }
+        return false
+    }
+    private func setDead(_ key: String, _ yes: Bool) {
+        deadLock.lock(); dead[key] = yes ? Date().addingTimeInterval(600) : nil; deadLock.unlock()
+    }
+
+    func connectUpstream(_ host: String, _ port: UInt16, pins: [String], listed: Bool) throws -> (Int32, String) {
+        var ips = [String]()
+        for p in pins { ips += isIPv4(p) ? [p] : resolver.resolve(p, allowSystem: false) }
+        if pins.isEmpty { ips += resolver.resolve(host, allowSystem: !listed).shuffled() }
+        var seen = Set<String>()
+        ips = ips.filter { seen.insert($0).inserted }
+        if ips.isEmpty { throw NetError(description: "cannot resolve \(host)") }
+        let alive = ips.filter { !isDead("\($0):\(port)") }
+        var last: Error = NetError.timeout
+        for ip in (alive.isEmpty ? ips : alive).prefix(3) {
+            do {
+                let fd = try tcpConnect(ip, port, timeout: cfg.connectTimeout)
+                setDead("\(ip):\(port)", false)
+                return (fd, ip)
+            } catch let e as NetError {
+                last = e
+                if e.description == NetError.timeout.description { setDead("\(ip):\(port)", true) }
+                Log.d("connect \(host) (\(ip)):\(port) failed: \(e)")
+            }
+        }
+        if !pins.isEmpty { return try connectUpstream(host, port, pins: [], listed: listed) }
+        throw last
+    }
+
+    // ---- client's first payload ----
+    private func readFirst(_ c: Int32) -> [UInt8] {
+        guard var data = try? recvSome(c, timeout: cfg.firstWait), !data.isEmpty else { return [] }
+        let deadline = Date().addingTimeInterval(1)
+        if data[0] == 0x16 && data.count >= 5 {
+            let need = 5 + (Int(data[3]) << 8 | Int(data[4]))
+            while data.count < need, Date() < deadline,
+                  let d = try? recvSome(c, timeout: max(0.05, deadline.timeIntervalSinceNow)), !d.isEmpty { data += d }
+        } else if startsWithHTTPMethod(data) {
+            while findBytes(data, [13, 10, 13, 10]) == nil, data.count < 65536, Date() < deadline,
+                  let d = try? recvSome(c, timeout: max(0.05, deadline.timeIntervalSinceNow)), !d.isEmpty { data += d }
+        }
+        return data
+    }
+
+    // ---- SOCKS5 ----
+    typealias Reply = (Bool, Int32) -> Void
+    private func socks5(_ c: Int32) throws -> (String, UInt16, String?, Reply, [UInt8]) {
+        let t = 15.0
+        let hdr = try recvExact(c, 2, timeout: t)
+        let methods = try recvExact(c, Int(hdr[1]), timeout: t)
+        var user: String? = nil
+        if methods.contains(2) {
+            try sendAll(c, [5, 2])
+            let v = try recvExact(c, 1, timeout: t)[0]
+            let ul = Int(try recvExact(c, 1, timeout: t)[0])
+            user = String(decoding: try recvExact(c, ul, timeout: t), as: UTF8.self)
+            let pl = Int(try recvExact(c, 1, timeout: t)[0])
+            _ = try recvExact(c, pl, timeout: t)
+            try sendAll(c, [v, 0])
+        } else if methods.contains(0) {
+            try sendAll(c, [5, 0])
+        } else {
+            try sendAll(c, [5, 0xFF]); throw NetError(description: "no socks auth method")
+        }
+        let req = try recvExact(c, 4, timeout: t)
+        var host: String
+        switch req[3] {
+        case 1: host = try recvExact(c, 4, timeout: t).map(String.init).joined(separator: ".")
+        case 3: host = String(decoding: try recvExact(c, Int(try recvExact(c, 1, timeout: t)[0]), timeout: t), as: UTF8.self)
+        case 4: _ = try recvExact(c, 16, timeout: t); host = "ipv6"
+        default: throw NetError(description: "bad atyp")
+        }
+        let pb = try recvExact(c, 2, timeout: t)
+        let port = UInt16(pb[0]) << 8 | UInt16(pb[1])
+        if req[1] != 1 {
+            try? sendAll(c, [5, 7, 0, 1, 0, 0, 0, 0, 0, 0]); throw NetError(description: "socks cmd \(req[1])")
+        }
+        let reply: Reply = { ok, up in
+            if ok, let (ip, p) = localAddress(up) {
+                var b: [UInt8] = [5, 0, 0, 1] + ip.split(separator: ".").compactMap { UInt8($0) }
+                b.be16(p)
+                try? sendAll(c, b)
+            } else {
+                try? sendAll(c, [5, 4, 0, 1, 0, 0, 0, 0, 0, 0])
+            }
+        }
+        return (host, port, user, reply, [])
+    }
+
+    // ---- HTTP: CONNECT, plain proxy, local pages ----
+    private func http(_ c: Int32) throws -> (String, UInt16, String?, Reply, [UInt8])? {
+        var buf = [UInt8]()
+        var hdrEnd: Int? = nil
+        while hdrEnd == nil {
+            let d = try recvSome(c, timeout: 15)
+            if d.isEmpty { throw NetError(description: "eof in headers") }
+            buf += d
+            hdrEnd = findBytes(buf, [13, 10, 13, 10])
+            if buf.count > 65536 { throw NetError(description: "headers too long") }
+        }
+        let head = String(decoding: buf[0..<hdrEnd!], as: UTF8.self)
+        let rest = Array(buf[(hdrEnd! + 4)...])
+        let lines = head.components(separatedBy: "\r\n")
+        let rl = lines[0].split(separator: " ").map(String.init)
+        guard rl.count >= 2 else { throw NetError(description: "bad request line") }
+        let method = rl[0], target = rl[1], proto = rl.count > 2 ? rl[2] : "HTTP/1.1"
+        var hdrs = [String: String]()
+        for l in lines.dropFirst() {
+            if let i = l.firstIndex(of: ":") {
+                hdrs[l[..<i].trimmingCharacters(in: .whitespaces).lowercased()] = l[l.index(after: i)...].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        var user: String? = nil
+        if let a = hdrs["proxy-authorization"], a.lowercased().hasPrefix("basic "),
+           let d = Data(base64Encoded: String(a.dropFirst(6))), let s = String(data: d, encoding: .utf8) {
+            user = s.components(separatedBy: ":").first
+        }
+        if method == "CONNECT" {
+            guard let colon = target.lastIndex(of: ":") else { throw NetError(description: "bad CONNECT") }
+            let host = target[..<colon].trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            let port = UInt16(target[target.index(after: colon)...]) ?? 443
+            let reply: Reply = { ok, _ in
+                try? sendAll(c, Array((ok ? "HTTP/1.1 200 Connection established\r\n\r\n"
+                                          : "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").utf8))
+            }
+            return (host, port, user, reply, rest)
+        }
+        if target.hasPrefix("http://") {
+            let afterScheme = target.dropFirst(7)
+            let hp = afterScheme.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            let path = hp.count > 1 ? String(hp[1]) : ""
+            let hostPort = hp[0].split(separator: ":")
+            let host = String(hostPort[0])
+            let port = hostPort.count > 1 ? UInt16(hostPort[1]) ?? 80 : 80
+            var nl = ["\(method) /\(path) \(proto)"]
+            for l in lines.dropFirst() {
+                let k = l.components(separatedBy: ":")[0].trimmingCharacters(in: .whitespaces).lowercased()
+                if ["proxy-connection", "connection", "keep-alive", "proxy-authorization"].contains(k) { continue }
+                nl.append(l)
+            }
+            nl.append("Connection: close")
+            let first = Array((nl.joined(separator: "\r\n") + "\r\n\r\n").utf8) + rest
+            let reply: Reply = { ok, _ in
+                if !ok { try? sendAll(c, Array("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".utf8)) }
+            }
+            return (host, port, user, reply, first)
+        }
+        localPage(c, method: method, target: target, hdrs: hdrs)
+        return nil
+    }
+
+    private func respond(_ c: Int32, _ code: String, _ ctype: String, _ body: [UInt8]) {
+        let h = "HTTP/1.1 \(code)\r\nContent-Type: \(ctype)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        try? sendAll(c, Array(h.utf8) + body)
+    }
+
+    func statusJSON() -> [String: Any] {
+        [
+            "version": engineVersion,
+            "uptime": Int(Date().timeIntervalSince(stats.started)),
+            "raw_socket": inj.ok,
+            "raw_error": inj.error ?? "",
+            "strategy": defaultStrategy.spec,
+            "enabled": sys?.enabled ?? false,
+            "manages_proxy": sys != nil,
+            "connections": stats.conns, "active": stats.active,
+            "desync": stats.desync, "errors": stats.errors,
+            "domains": hostlist.domains.count,
+            "hostlist": cfg.hostlist ?? "",
+            "pid": Int(getpid()),
+        ]
+    }
+
+    private func localPage(_ c: Int32, method: String, target: String, hdrs: [String: String]) {
+        let path = target.components(separatedBy: "?")[0]
+        let isAPI = path.hasPrefix("/api/")
+        if isAPI && hdrs["x-propusk"] != "1" {  // custom header: a web page cannot send it without CORS preflight
+            respond(c, "403 Forbidden", "text/plain", Array("forbidden\n".utf8)); return
+        }
+        switch (method, path) {
+        case (_, "/proxy.pac"):
+            respond(c, "200 OK", "application/x-ns-proxy-autoconfig", Array(pac().utf8))
+        case (_, "/status"):
+            let d = (try? JSONSerialization.data(withJSONObject: statusJSON(), options: [.prettyPrinted, .sortedKeys])) ?? Data()
+            respond(c, "200 OK", "application/json", Array(d))
+        case ("GET", "/api/recent"):
+            let d = (try? JSONSerialization.data(withJSONObject: stats.snapshot(60))) ?? Data()
+            respond(c, "200 OK", "application/json", Array(d))
+        case ("POST", "/api/enable"), ("POST", "/api/disable"):
+            guard let sys = sys else {
+                respond(c, "409 Conflict", "text/plain", Array("system proxy is not managed by this engine\n".utf8)); return
+            }
+            let on = path == "/api/enable"
+            hostlist.reload()
+            sys.setEnabled(on, version: hostlist.version)
+            respond(c, "200 OK", "application/json", Array("{\"enabled\":\(on)}".utf8))
+        case ("POST", "/api/reload"):
+            hostlist.reload()
+            respond(c, "200 OK", "application/json", Array("{\"domains\":\(hostlist.domains.count)}".utf8))
+        default:
+            respond(c, "200 OK", "text/plain", Array("propusk \(engineVersion)\n".utf8))
+        }
+    }
+
+    func pac() -> String {
+        hostlist.reload()
+        let proxy = "PROXY \(cfg.listen):\(cfg.port); DIRECT"
+        let cond = cfg.all ? "true" : hostlist.domains
+            .map { "dnsDomainIs(h, \".\($0)\") || h == \"\($0)\"" }.joined(separator: " ||\n    ")
+        return """
+        function FindProxyForURL(url, host) {
+          var h = host.toLowerCase();
+          if (url.substring(0, 6) != "https:" && url.substring(0, 4) != "wss:") return "DIRECT";
+          if (\(cond.isEmpty ? "false" : cond))
+            return "\(proxy)";
+          return "DIRECT";
+        }
+
+        """
+    }
+
+    // ---- one client connection ----
+    func handle(_ c: Int32) {
+        stats.begin()
+        let t0 = Date()
+        var rec: [String: Any] = ["t": Int(t0.timeIntervalSince1970)]
+        var up: Int32 = -1
+        defer {
+            if up >= 0 { close(up) }
+            close(c)
+            stats.end()
+            rec["ms"] = Int(Date().timeIntervalSince(t0) * 1000)
+            if let host = rec["host"] {
+                if rec["cms"] == nil { stats.add(rec) }
+                let strat = rec["strategy"] as? String ?? "none"
+                let err = rec["error"] as? String
+                let line = "\(host):\(rec["port"] ?? "") ip=\(rec["ip"] ?? "-") connect=\(rec["cms"] ?? "-")ms strat=\(strat) mode=\(rec["mode"] ?? "-") up=\(rec["up"] ?? "-") down=\(rec["down"] ?? "-") \(rec["ms"]!)ms" + (err.map { " ERR \($0)" } ?? "")
+                if strat != "none" || err != nil { Log.i(line) } else { Log.d(line) }
+            } else if let e = rec["error"] {
+                Log.d("client: \(e)")
+            }
+        }
+        do {
+            var p = pollfd(fd: c, events: Int16(POLLIN), revents: 0)
+            guard poll(&p, 1, 15000) > 0 else { return }
+            var b: UInt8 = 0
+            guard recv(c, &b, 1, MSG_PEEK) == 1 else { return }
+            let parsed = b == 5 ? try socks5(c) : try http(c)
+            guard let (host, port, user, reply, early) = parsed else { return }
+            rec["host"] = host; rec["port"] = Int(port)
+            let entry = hostlist.match(host)
+            var strat: Strategy
+            if let u = user, !u.isEmpty {
+                do { strat = try Strategy(u) } catch { Log.w("\(error)"); reply(false, -1); return }
+            } else if entry != nil || cfg.all {
+                strat = entry?.strategy ?? defaultStrategy
+            } else {
+                strat = try Strategy("none")
+            }
+            rec["strategy"] = strat.spec
+            if host == "ipv6" { reply(false, -1); rec["error"] = "ipv6 unsupported"; return }
+            if let via = entry?.via, (user ?? "").isEmpty {
+                // tunnel: blocked by IP, no desync can help — hand the whole connection to the upstream proxy
+                rec["strategy"] = "via"
+                rec["ip"] = via.label
+                let tc = Date()
+                do {
+                    up = try via.open(to: host, port, resolver: resolver, timeout: cfg.connectTimeout + 4)
+                } catch {
+                    rec["error"] = "upstream: \(error)"
+                    stats.addError()
+                    reply(false, -1)
+                    return
+                }
+                rec["cms"] = Int(Date().timeIntervalSince(tc) * 1000)
+                stats.add(rec)
+                reply(true, up)
+                rec["mode"] = "tunnel"
+                let (u, d, err) = relay(c, up)
+                rec["up"] = u
+                rec["down"] = d
+                if !err.isEmpty { rec["error"] = err }
+                return
+            }
+            let tc = Date()
+            do {
+                let (fd, ip) = try connectUpstream(host, port, pins: entry?.pins ?? [], listed: entry != nil)
+                up = fd
+                rec["ip"] = ip
+                rec["cms"] = Int(Date().timeIntervalSince(tc) * 1000)
+                stats.add(rec)
+            } catch {
+                rec["error"] = "connect: \(error)"
+                stats.addError()
+                reply(false, -1)
+                return
+            }
+            reply(true, up)
+            let data = early.isEmpty ? readFirst(c) : early
+            if !data.isEmpty {
+                let mode = try desyncSend(up: up, data: data, st: strat, inj: inj, dst: rec["ip"] as! String, dport: port)
+                rec["mode"] = mode
+                if mode == "desync" { stats.addDesync() }
+            }
+            let (u, d, err) = relay(c, up)
+            rec["up"] = u + data.count
+            rec["down"] = d
+            if !err.isEmpty { rec["error"] = err }
+            // sent a hello, got nothing back for seconds: this IP is filtered — avoid it for a while
+            // (not for strategies forced by «Подобрать»: a failing candidate says nothing about the IP)
+            let forced = !(user ?? "").isEmpty
+            if d == 0 && !data.isEmpty && !strat.none && !forced && Date().timeIntervalSince(t0) > 3, let ip = rec["ip"] as? String {
+                setDead("\(ip):\(port)", true)
+                Log.i("no reply from \(ip) for \(host), avoiding it for 10 min")
+            }
+        } catch {
+            rec["error"] = "\(error)"
+        }
+    }
+
+    func serve() throws {
+        let ls = socket(AF_INET, SOCK_STREAM, 0)
+        if ls < 0 { throw NetError.sys("socket") }
+        setOpt(ls, SOL_SOCKET, SO_REUSEADDR, 1)
+        guard var addr = sockaddrIn(cfg.listen, cfg.port) else { throw NetError(description: "bad listen address") }
+        let br = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(ls, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        if br != 0 { throw NetError.sys("bind \(cfg.listen):\(cfg.port)") }
+        if listen(ls, 512) != 0 { throw NetError.sys("listen") }
+        Log.i("propusk-engine \(engineVersion) on \(cfg.listen):\(cfg.port), raw socket: \(inj.ok ? "ok" : "UNAVAILABLE (\(inj.error ?? "")) - run as root"), default strategy: \(defaultStrategy), \(cfg.all ? "all hosts" : "\(hostlist.domains.count) domains")")
+        if let sys = sys {
+            let v = hostlist.version
+            DispatchQueue.global().async { sys.apply(version: v) }
+            // re-check every 2 minutes: new interfaces, settings reset by other apps
+            Thread.detachNewThread {
+                while true {
+                    Thread.sleep(forTimeInterval: 120)
+                    self.hostlist.reload()
+                    sys.apply(version: self.hostlist.version)
+                }
+            }
+        }
+        while true {
+            let c = accept(ls, nil, nil)
+            if c < 0 { if errno == EINTR || errno == ECONNABORTED { continue }; Thread.sleep(forTimeInterval: 0.05); continue }
+            setOpt(c, SOL_SOCKET, SO_NOSIGPIPE, 1)
+            let t = Thread { self.handle(c) }
+            t.stackSize = 512 * 1024
+            t.start()
+        }
+    }
+}

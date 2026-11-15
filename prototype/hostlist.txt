@@ -1,0 +1,48 @@
+# obhod hostlist: домены, к которым применяется обход DPI.
+# Формат строки:  домен [стратегия] [ip=a.b.c.d,...]
+#   - домен покрывает и все поддомены;
+#   - без стратегии берётся стратегия по умолчанию (fake_badseq_md5_splitkw_tlsreckw;
+#     без root она сама упрощается до splitkw_tlsreckw — этого хватает только YouTube);
+#   - ip= — к каким IP подключаться в первую очередь (если родные IP сервиса
+#     заблокированы, а соседние IP той же компании открыты).
+# Файл перечитывается на лету, перезапуск не нужен.
+
+# --- YouTube (работает и без root) ---
+youtube.com
+youtu.be
+googlevideo.com
+ytimg.com
+ggpht.com
+youtube-nocookie.com
+youtubekids.com
+youtubei.googleapis.com
+youtube.googleapis.com
+yt3.googleusercontent.com
+play.google.com
+
+# --- Сайты из реестра (нужен root: фейк-пакеты) ---
+discord.com
+discord.gg
+discordapp.com
+discordapp.net
+discord.media
+x.com             ip=172.66.0.227,162.159.140.229   # роутер и иногда DNS дают IP Fastly, там x.com не работает
+twitter.com
+twimg.com
+t.co
+rutracker.org
+rutracker.cc
+linkedin.com
+licdn.com
+medium.com
+patreon.com
+
+# --- Meta (нужен root; свои IP Instagram/WhatsApp закрыты, ходим через соседние) ---
+facebook.com      ip=157.240.205.35   # 31.13.72.36 из DNS бывает закрыт
+fb.com
+fbcdn.net
+messenger.com
+instagram.com     ip=157.240.205.63,157.240.205.35,57.144.112.34
+cdninstagram.com
+whatsapp.com      ip=157.240.205.35
+whatsapp.net
