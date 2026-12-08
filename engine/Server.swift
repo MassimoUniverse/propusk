@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-let engineVersion = "1.3.0"
+let engineVersion = "1.4.0"
 
 struct Config {
     var listen = "127.0.0.1"
@@ -266,6 +266,8 @@ final class Server {
             }
         }
         var user: String? = nil
+        // the menu's own checks say so, to stay out of the list of recent connections
+        Thread.current.threadDictionary["propusk.probe"] = hdrs["x-propusk-probe"] != nil ? true : nil
         if let a = hdrs["proxy-authorization"], a.lowercased().hasPrefix("basic "),
            let d = Data(base64Encoded: String(a.dropFirst(6))), let s = String(data: d, encoding: .utf8) {
             user = s.components(separatedBy: ":").first
@@ -391,7 +393,7 @@ final class Server {
             stats.end()
             rec["ms"] = Int(Date().timeIntervalSince(t0) * 1000)
             if let host = rec["host"] {
-                if rec["cms"] == nil { stats.add(rec) }
+                if (rec["user"] as? Bool) != true { stats.add(rec) }       // not the picker's forced probes
                 let strat = rec["strategy"] as? String ?? "none"
                 let err = rec["error"] as? String
                 let line = "\(host):\(rec["port"] ?? "") ip=\(rec["ip"] ?? "-") connect=\(rec["cms"] ?? "-")ms strat=\(strat) mode=\(rec["mode"] ?? "-") up=\(rec["up"] ?? "-") down=\(rec["down"] ?? "-") \(rec["ms"]!)ms" + (err.map { " ERR \($0)" } ?? "")
@@ -408,7 +410,9 @@ final class Server {
             let parsed = b == 5 ? try socks5(c) : try http(c)
             guard let (host, port, user, reply, early) = parsed else { return }
             rec["host"] = host; rec["port"] = Int(port)
+            if !(user ?? "").isEmpty || Thread.current.threadDictionary["propusk.probe"] != nil { rec["user"] = true }
             let entry = hostlist.match(host)
+            if let sec = entry?.section { rec["section"] = sec }
             var strat: Strategy
             if let u = user, !u.isEmpty {
                 do { strat = try Strategy(u) } catch { Log.w("\(error)"); reply(false, -1); return }
@@ -433,7 +437,6 @@ final class Server {
                     return
                 }
                 rec["cms"] = Int(Date().timeIntervalSince(tc) * 1000)
-                stats.add(rec)
                 reply(true, up)
                 rec["mode"] = "tunnel"
                 let (u, d, err) = relay(c, up)
@@ -452,7 +455,6 @@ final class Server {
                     cap.learn(ip: ip, section: sec, host: host, why: "address of \(host)")
                 }
                 rec["cms"] = Int(Date().timeIntervalSince(tc) * 1000)
-                stats.add(rec)
             } catch {
                 rec["error"] = "connect: \(error)"
                 stats.addError()
@@ -504,12 +506,18 @@ final class Server {
         var line = ""
         var err: String? = nil
         var strat = (try? Strategy("none"))!
+        var rec: [String: Any] = ["t": Int(t0.timeIntervalSince1970), "ip": orig.ip, "port": Int(orig.port), "captured": true]
         defer {
             if up >= 0 { close(up) }
             close(c)
             stats.end()
-            let msg = "captured \(line) \(Int(Date().timeIntervalSince(t0) * 1000))ms" + (err.map { " ERR \($0)" } ?? "")
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            let msg = "captured \(line) \(ms)ms" + (err.map { " ERR \($0)" } ?? "")
             if !strat.none || err != nil { Log.i(msg) } else { Log.d(msg) }
+            rec["ms"] = ms
+            rec["strategy"] = strat.spec
+            if let e = err { rec["error"] = e }
+            if rec["host"] != nil && rec["app"] != nil { stats.add(rec) }
         }
         let owner = cap.section(forClientPort: peerPort)          // the listed program, if it is one of them
         let data = readFirst(c)
@@ -532,6 +540,8 @@ final class Server {
             }
         }
         let who = owner.map { "[\($0.1)] " } ?? ""
+        if let h = host { rec["host"] = h }
+        if let o = owner { rec["app"] = o.0.app ?? o.1; rec["section"] = o.0.name }
         line = "\(who)\(host ?? "-") \(orig.ip):\(orig.port) strat=\(via != nil ? "via" : strat.spec)\(auto == "desync" ? " (auto)" : "")"
         if let o = owner { cap.learn(ip: orig.ip, section: o.0.name, host: host, why: "from \(o.1)") }
         do {
@@ -549,6 +559,7 @@ final class Server {
             }
             let (u, d, e) = relay(c, up, watch: auto != nil && via == nil)
             line += " up=\(u + data.count) down=\(d)"
+            rec["up"] = u + data.count; rec["down"] = d
             if e == "noreply" || e == "stall", let h = host, auto != nil {
                 cap.autoFailed(h, withDesync: auto == "desync", how: e, bytes: d)
                 err = e
