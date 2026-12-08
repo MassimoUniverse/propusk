@@ -99,6 +99,47 @@ func tlsRecordSplit(_ d: [UInt8], _ cuts: [Int]) -> [UInt8] {
 let fakeClientHello: [UInt8] = hexBytes(fakeClientHelloHex)
 let fakeHTTP: [UInt8] = Array("GET / HTTP/1.1\r\nHost: www.iana.org\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\n\r\n".utf8)
 
+/// Named fake payloads ("blob<name>" token): 4pda, google, sferum, onetrust, 5ka, stun, zero.
+let blobs: [String: [UInt8]] = {
+    var d = blobHex.mapValues(hexBytes)
+    d["zero"] = [UInt8](repeating: 0, count: 256)
+    return d
+}()
+
+/// `n` bytes of `blob`, repeated as needed (seqovl pattern).
+func pattern(_ blob: [UInt8], _ n: Int) -> [UInt8] {
+    guard !blob.isEmpty, n > 0 else { return [] }
+    var out = [UInt8]()
+    out.reserveCapacity(n)
+    while out.count < n { out += blob.prefix(n - out.count) }
+    return out
+}
+
+/// The template ClientHello with another server name (all enclosing lengths fixed up).
+func makeClientHello(sni: String) -> [UInt8] {
+    let tpl = fakeClientHello
+    guard let h = parseSNI(tpl), !sni.isEmpty, sni.utf8.count < 250 else { return tpl }
+    let name = Array(sni.utf8)
+    let delta = name.count - h.length
+    var out = Array(tpl[0..<h.offset]) + name + Array(tpl[(h.offset + h.length)...])
+    func add16(_ pos: Int) {
+        let v = (Int(out[pos]) << 8 | Int(out[pos + 1])) + delta
+        out[pos] = UInt8(v >> 8); out[pos + 1] = UInt8(v & 0xFF)
+    }
+    add16(3)                 // TLS record length
+    add16(7)                 // handshake length (low 16 bits of the 24-bit field)
+    add16(h.offset - 2)      // host name length
+    add16(h.offset - 5)      // server name list length
+    add16(h.offset - 7)      // SNI extension length
+    // total extensions length sits right after the compression methods
+    var p = 5 + 4 + 2 + 32
+    p += 1 + Int(tpl[p])
+    p += 2 + (Int(tpl[p]) << 8 | Int(tpl[p + 1]))
+    p += 1 + Int(tpl[p])
+    add16(p)
+    return out
+}
+
 func hexBytes(_ s: String) -> [UInt8] {
     var out = [UInt8]()
     var it = s.utf8.makeIterator()
@@ -161,9 +202,13 @@ func markerPositions(_ m: String, _ h: HostInfo?) -> [Int] {
 
 // MARK: - strategy
 
-/// Tokens joined by "_", e.g. fake_badseq_md5_splitkw_tlsreckw
+/// Tokens joined by "_", e.g. fake_badseq_md5_splitkw_tlsreckw or seqovl568_blob4pda
 ///   none | fake | fakerand | ttlN | badsum | badseq | md5 | repN | split<marker> |
-///   tlsrec<marker> | fsplit | disorder | delayN
+///   tlsrec<marker> | fsplit | disorder | delayN |
+///   seqovlN      — zapret's "multisplit:seqovl": a segment that starts N bytes before the real data,
+///                  filled with the pattern, and ends with the first real piece (default split: byte 1)
+///   blob<name>   — which fake / pattern to use: 4pda, google, sferum, onetrust, 5ka, stun, zero
+///   sni:<host>   — fake ClientHello generated for this server name
 /// markers: N, sni, sniN, mid, sld, kw, labels, end, rec (record boundary)
 final class Strategy: CustomStringConvertible {
     let spec: String
@@ -175,13 +220,14 @@ final class Strategy: CustomStringConvertible {
     var tlsrec = [String]()
     var fsplit = false, disorder = false
     var delay: Double = 0
+    var seqovl = 0
+    var blob: [UInt8]? = nil       // explicit fake / pattern
 
     var description: String { spec }
 
     init(_ s: String) throws {
         spec = s.isEmpty ? "none" : s
-        let toks = spec.lowercased().replacingOccurrences(of: "-", with: "_")
-            .replacingOccurrences(of: ",", with: "_").split(separator: "_").map(String.init)
+        let toks = spec.lowercased().replacingOccurrences(of: ",", with: "_").split(separator: "_").map(String.init)
         for t in toks {
             switch t {
             case "none": none = true
@@ -196,6 +242,11 @@ final class Strategy: CustomStringConvertible {
                 if t.hasPrefix("ttl"), let n = UInt8(t.dropFirst(3)) { ttl = n }
                 else if t.hasPrefix("rep"), let n = Int(t.dropFirst(3)) { rep = max(1, n) }
                 else if t.hasPrefix("delay"), let n = Int(t.dropFirst(5)) { delay = Double(n) / 1000 }
+                else if t.hasPrefix("seqovl"), let n = Int(t.dropFirst(6)), n > 0, n <= 1300 { seqovl = n }
+                else if t.hasPrefix("blob") {
+                    guard let b = blobs[String(t.dropFirst(4))] else { throw NetError(description: "unknown blob: \(t)") }
+                    blob = b
+                } else if t.hasPrefix("sni:"), t.count > 4 { blob = makeClientHello(sni: String(t.dropFirst(4))) }
                 else if t.hasPrefix("tlsrec") {
                     let v = t.dropFirst(6).isEmpty ? "mid" : String(t.dropFirst(6))
                     guard validMarker(v) else { throw NetError(description: "bad tlsrec: \(t)") }
@@ -210,9 +261,10 @@ final class Strategy: CustomStringConvertible {
             }
         }
         if (fsplit || disorder) && splits.isEmpty { splits = ["mid"] }
+        if seqovl > 0 && splits.isEmpty { splits = ["1"] }
     }
 
-    var needsRaw: Bool { !none && (fake || fsplit || disorder) }
+    var needsRaw: Bool { !none && (fake || fsplit || disorder || seqovl > 0) }
 }
 
 /// Send the client's first payload upstream according to the strategy. Returns a short mode tag.
@@ -280,10 +332,20 @@ func desyncSend(up: Int32, data input: [UInt8], st: Strategy, inj: Injector, dst
 
     if st.fake {
         let fk: [UInt8]
-        if info?.kind == "http" { fk = fakeHTTP }
+        if let b = st.blob { fk = b }
+        else if info?.kind == "http" { fk = fakeHTTP }
         else if st.fakerand && info?.kind == "tls" { fk = garbage }
         else { fk = fakeClientHello }
         try fakePkt(seq0, fk)
+        if st.delay > 0 { Thread.sleep(forTimeInterval: st.delay) }
+    }
+    if st.seqovl > 0, let first = segs.first {
+        // The DPI takes this packet for the start of the stream and reads the pattern's server name.
+        // The server cuts off everything before its expected sequence number and keeps only the real piece
+        // (which the kernel then sends once more on its own — a harmless duplicate).
+        let pat = pattern(st.blob ?? blobs["4pda"]!, st.seqovl)
+        try inj.send(src: src, sport: sport, dst: dst, dport: dport, seq: seq0 &- UInt32(st.seqovl), ack: ack,
+                     payload: pat + Array(first.1))
         if st.delay > 0 { Thread.sleep(forTimeInterval: st.delay) }
     }
     if st.disorder && segs.count > 1 {

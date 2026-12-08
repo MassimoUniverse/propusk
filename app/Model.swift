@@ -13,6 +13,11 @@ let candidateStrategies = [
     "fake_badseq_md5_splitkw_tlsreckw",
     "splitkw_tlsreckw",
     "fake_badseq_md5",
+    "seqovl568_blob4pda",                       // zapret 2.0 "general": fake start of stream for a whitelisted site
+    "fake_badseq_md5_blob4pda",
+    "seqovl652_blobgoogle_split2",              // zapret 2.0 "ALT2"
+    "fake_badseq_md5_blobsferum",
+    "seqovl568_blob4pda_splitkw_tlsreckw",
     "fake_md5_splitkw_tlsreckw",
     "fake_badseq_splitkw_tlsreckw",
     "fake_badsum_splitkw_tlsreckw",
@@ -40,6 +45,32 @@ struct EngineStatus: Decodable {
     let desync: Int
     let errors: Int
     let domains: Int
+    let capture: CaptureStatus?
+}
+
+/// Transparent capture of programs that ignore the system proxy (hostlist groups with app=).
+struct CaptureStatus: Decodable {
+    let active: Bool
+    let error: String
+    let self_test: String
+    let apps: [String]
+    let running: [String]
+    let addresses: Int
+}
+
+/// Split a hostlist line on blanks, keeping "quoted parts" together (same rule as the engine).
+func hostlistTokens(_ line: String, keepQuotes: Bool = false) -> [String] {
+    var out = [String](), cur = "", quoted = false, has = false
+    for ch in line {
+        if ch == "\"" { quoted.toggle(); has = true; if keepQuotes { cur.append(ch) }; continue }
+        if (ch == " " || ch == "\t") && !quoted {
+            if has { out.append(cur); cur = ""; has = false }
+            continue
+        }
+        cur.append(ch); has = true
+    }
+    if has { out.append(cur) }
+    return out
 }
 
 struct Group: Identifiable {
@@ -48,6 +79,7 @@ struct Group: Identifiable {
     var tests: [String]
     var line: Int           // header line index in the file
     var tunnel = false      // via= upstream proxy: nothing to pick
+    var app: String? = nil  // program captured transparently
     var title: String {
         switch id {
         case "youtube": return "YouTube"
@@ -224,16 +256,17 @@ final class Model: ObservableObject {
         var out = [Group]()
         for (i, raw) in text.components(separatedBy: "\n").enumerated() {
             let line = raw.components(separatedBy: "#")[0]
-            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            let parts = hostlistTokens(line)
             guard let first = parts.first, first.hasPrefix("[") else { continue }
             let name = first.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-            var strat = "", tests = [String](), tunnel = false
+            var strat = "", tests = [String](), tunnel = false, app: String? = nil
             for p in parts.dropFirst() {
                 if p.hasPrefix("test=") { tests = p.dropFirst(5).split(separator: ",").map(String.init) }
                 else if p.hasPrefix("via=") { tunnel = true }
-                else if !p.contains("=") { strat = p }
+                else if p.hasPrefix("app=") { app = String(p.dropFirst(4)) }
+                else if !p.contains("=") && p != "capture" { strat = p }
             }
-            out.append(Group(id: name, strategy: strat, tests: tests, line: i, tunnel: tunnel))
+            out.append(Group(id: name, strategy: strat, tests: tests, line: i, tunnel: tunnel, app: app))
         }
         groups = out
     }
@@ -241,9 +274,10 @@ final class Model: ObservableObject {
     private func writeStrategy(_ g: Group, _ strategy: String) {
         guard var lines = try? String(contentsOfFile: hostlistPath, encoding: .utf8).components(separatedBy: "\n"),
               g.line < lines.count else { return }
-        var header = "[\(g.id)] \(strategy)"
-        if !g.tests.isEmpty { header += " test=" + g.tests.joined(separator: ",") }
-        lines[g.line] = header
+        // keep every option of the header (test=, app="…", capture, via=) and replace only the strategy
+        let old = hostlistTokens(lines[g.line].components(separatedBy: "#")[0], keepQuotes: true)
+        let options = old.dropFirst().filter { $0.contains("=") || $0 == "capture" }
+        lines[g.line] = (["[\(g.id)]", strategy] + options).joined(separator: " ")
         do {
             // in place: the folder is root-owned, the file is ours
             try lines.joined(separator: "\n").write(toFile: hostlistPath, atomically: false, encoding: .utf8)

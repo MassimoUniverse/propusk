@@ -121,14 +121,43 @@ final class Resolver {
 
 /// File format:
 ///   # comment
-///   [section] [strategy] [test=url,url]   — strategy for the domains below
+///   [section] [strategy] [test=url,url] [via=socks5://…] [app="Process Name"] [capture]
 ///   domain [strategy] [ip=1.2.3.4,other.host]
+/// app=  — a program that ignores the system proxy: its connections are captured transparently and get
+///         the section's strategy (the name is matched as a prefix of the process name)
+/// capture — capture connections to the section's domains transparently even without a program
 /// A domain covers its subdomains. ip= lists addresses (or hostnames resolved via DoH) to try
 /// before the domain's own DNS answer — for services whose own IPs are blocked.
 final class Hostlist {
     struct Entry { let strategy: Strategy?; let pins: [String]; let section: String?; let via: Upstream? }
+    struct Section {
+        let name: String
+        var strategy: Strategy?
+        var via: Upstream?
+        var app: String?
+        var capture = false
+        var domains = [String]()
+    }
     let path: String?
     private(set) var entries = [String: Entry]()
+    private var sections = [Section]()
+    /// Sections whose traffic is captured transparently.
+    var captureSections: [Section] { lock.lock(); defer { lock.unlock() }; return sections.filter { $0.app != nil || $0.capture } }
+
+    /// Split on blanks, keeping "quoted parts" together (quotes are dropped).
+    static func tokens(_ line: String) -> [String] {
+        var out = [String](), cur = "", quoted = false, has = false
+        for ch in line {
+            if ch == "\"" { quoted.toggle(); has = true; continue }
+            if (ch == " " || ch == "\t") && !quoted {
+                if has { out.append(cur); cur = ""; has = false }
+                continue
+            }
+            cur.append(ch); has = true
+        }
+        if has { out.append(cur) }
+        return out
+    }
     private(set) var mtime: Date?
     private let lock = NSLock()
     var onChange: (() -> Void)?
@@ -151,22 +180,32 @@ final class Hostlist {
         var secStrategy: Strategy? = nil
         var secName: String? = nil
         var secVia: Upstream? = nil
+        var secs = [Section]()
         for (n, raw) in text.components(separatedBy: .newlines).enumerated() {
             let line = raw.components(separatedBy: "#")[0]
-            var parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            var parts = Hostlist.tokens(line)
             guard !parts.isEmpty else { continue }
             if parts[0].hasPrefix("[") {
                 secName = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
                 secStrategy = nil
                 secVia = nil
+                var sec = Section(name: secName!)
                 for p in parts.dropFirst() {
                     if p.hasPrefix("via=") {
                         secVia = Upstream(String(p.dropFirst(4)))
                         if secVia == nil { Log.w("\(path):\(n + 1): bad via= (need socks5://user:pass@host:port)") }
+                    } else if p.hasPrefix("app=") {
+                        let a = String(p.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                        if a.count >= 3 { sec.app = a } else { Log.w("\(path):\(n + 1): app= name is too short") }
+                    } else if p == "capture" {
+                        sec.capture = true
                     } else if !p.contains("=") {
                         do { secStrategy = try Strategy(p) } catch { Log.w("\(path):\(n + 1): \(error)") }
                     }
                 }
+                sec.strategy = secStrategy
+                sec.via = secVia
+                secs.append(sec)
                 continue
             }
             let dom = parts.removeFirst().lowercased()
@@ -185,9 +224,11 @@ final class Hostlist {
                 }
             }
             out[dom] = Entry(strategy: strat ?? secStrategy, pins: pins, section: secName, via: via ?? secVia)
+            if !secs.isEmpty { secs[secs.count - 1].domains.append(dom) }
         }
         lock.lock()
         entries = out
+        sections = secs
         mtime = m
         lock.unlock()
         Log.i("hostlist: \(out.count) domains from \(path)")

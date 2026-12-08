@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-let engineVersion = "1.2.0"
+let engineVersion = "1.3.0"
 
 struct Config {
     var listen = "127.0.0.1"
@@ -13,6 +13,7 @@ struct Config {
     var connectTimeout = 4.0
     var stateFile: String? = nil
     var manageSystemProxy = false
+    var capturePort: UInt16 = 0          // transparent port for pf-redirected connections (0 = off, needs root)
 }
 
 // MARK: - stats
@@ -124,6 +125,7 @@ final class Server {
     let defaultStrategy: Strategy
     let stats = Stats()
     let sys: SystemProxy?
+    private(set) var capture: Capture?
     private var dead = [String: Date]()
     private let deadLock = NSLock()
 
@@ -132,8 +134,15 @@ final class Server {
         defaultStrategy = try Strategy(cfg.strategy)
         hostlist = Hostlist(path: cfg.hostlist)
         sys = cfg.manageSystemProxy ? SystemProxy(port: cfg.port, statePath: cfg.stateFile) : nil
+        if cfg.capturePort != 0 && geteuid() == 0 {
+            let dir = cfg.stateFile.map { ($0 as NSString).deletingLastPathComponent }
+            capture = Capture(server: self, port: cfg.capturePort, statePath: dir.map { $0 + "/capture.json" })
+            capture?.enabled = sys?.enabled ?? true
+        }
         hostlist.onChange = { [weak self] in
-            guard let self = self, let sys = self.sys else { return }
+            guard let self = self else { return }
+            self.capture?.configure(self.hostlist.captureSections)
+            guard let sys = self.sys else { return }
             let v = self.hostlist.version
             DispatchQueue.global().async { sys.apply(version: v) }
         }
@@ -174,7 +183,7 @@ final class Server {
     }
 
     // ---- client's first payload ----
-    private func readFirst(_ c: Int32) -> [UInt8] {
+    func readFirst(_ c: Int32) -> [UInt8] {
         guard var data = try? recvSome(c, timeout: cfg.firstWait), !data.isEmpty else { return [] }
         let deadline = Date().addingTimeInterval(1)
         if data[0] == 0x16 && data.count >= 5 {
@@ -314,6 +323,7 @@ final class Server {
             "domains": hostlist.domains.count,
             "hostlist": cfg.hostlist ?? "",
             "pid": Int(getpid()),
+            "capture": capture?.status() ?? ["active": false, "error": "", "self_test": "off", "apps": [String](), "running": [String](), "addresses": 0],
         ]
     }
 
@@ -332,6 +342,9 @@ final class Server {
         case ("GET", "/api/recent"):
             let d = (try? JSONSerialization.data(withJSONObject: stats.snapshot(60))) ?? Data()
             respond(c, "200 OK", "application/json", Array(d))
+        case ("GET", "/api/capture"):
+            let d = (try? JSONSerialization.data(withJSONObject: capture?.details() ?? [:], options: [.prettyPrinted, .sortedKeys])) ?? Data()
+            respond(c, "200 OK", "application/json", Array(d))
         case ("POST", "/api/enable"), ("POST", "/api/disable"):
             guard let sys = sys else {
                 respond(c, "409 Conflict", "text/plain", Array("system proxy is not managed by this engine\n".utf8)); return
@@ -339,6 +352,7 @@ final class Server {
             let on = path == "/api/enable"
             hostlist.reload()
             sys.setEnabled(on, version: hostlist.version)
+            capture?.setEnabled(on)
             respond(c, "200 OK", "application/json", Array("{\"enabled\":\(on)}".utf8))
         case ("POST", "/api/reload"):
             hostlist.reload()
@@ -433,6 +447,10 @@ final class Server {
                 let (fd, ip) = try connectUpstream(host, port, pins: entry?.pins ?? [], listed: entry != nil)
                 up = fd
                 rec["ip"] = ip
+                if let cap = capture, let sec = entry?.section, (user ?? "").isEmpty,
+                   hostlist.captureSections.contains(where: { $0.name == sec }) {
+                    cap.learn(ip: ip, section: sec, host: host, why: "address of \(host)")
+                }
                 rec["cms"] = Int(Date().timeIntervalSince(tc) * 1000)
                 stats.add(rec)
             } catch {
@@ -464,17 +482,129 @@ final class Server {
         }
     }
 
-    func serve() throws {
+    // ---- one transparently captured connection (redirected here by pf) ----
+    func handleCaptured(_ c: Int32) {
+        guard let cap = capture, let (peerIP, peerPort) = peerAddress(c), let (localIP, localPort) = localAddress(c) else {
+            close(c)
+            return
+        }
+        cap.began(port: peerPort)
+        defer { cap.ended(port: peerPort) }
+        guard let orig = cap.pf.originalDestination(peerIP: peerIP, peerPort: peerPort, localIP: localIP, localPort: localPort) else {
+            Log.w("capture: cannot find the original destination of a redirected connection")
+            close(c)
+            return
+        }
+        if orig.ip == PF.testIP { cap.noteSelfTest(method: orig.method); close(c); return }
+        if orig.ip == "127.0.0.1" || orig.ip == localIP && orig.port == localPort { close(c); return }   // never loop
+
+        stats.begin()
+        let t0 = Date()
+        var up: Int32 = -1
+        var line = ""
+        var err: String? = nil
+        var strat = (try? Strategy("none"))!
+        defer {
+            if up >= 0 { close(up) }
+            close(c)
+            stats.end()
+            let msg = "captured \(line) \(Int(Date().timeIntervalSince(t0) * 1000))ms" + (err.map { " ERR \($0)" } ?? "")
+            if !strat.none || err != nil { Log.i(msg) } else { Log.d(msg) }
+        }
+        let owner = cap.section(forClientPort: peerPort)          // the listed program, if it is one of them
+        let data = readFirst(c)
+        let info = data.isEmpty ? nil : targetInfo(data)
+        let host = info?.name
+        let entry = host.flatMap { hostlist.match($0) }
+        // Hostlist sites get their strategy. Anything else a captured program talks to is sent as is — a fake
+        // breaks some healthy servers — and watched: if it dies the DPI way, the program's strategy takes over.
+        var via = entry?.via
+        var auto: String? = nil                                   // "plain" / "desync" for hosts outside the list
+        if entry != nil {
+            strat = entry?.strategy ?? defaultStrategy
+        } else if let o = owner, let h = host, info?.kind == "tls" {
+            if cap.autoDesync(h) {
+                strat = o.0.strategy ?? defaultStrategy
+                via = o.0.via
+                auto = "desync"
+            } else {
+                auto = "plain"
+            }
+        }
+        let who = owner.map { "[\($0.1)] " } ?? ""
+        line = "\(who)\(host ?? "-") \(orig.ip):\(orig.port) strat=\(via != nil ? "via" : strat.spec)\(auto == "desync" ? " (auto)" : "")"
+        if let o = owner { cap.learn(ip: orig.ip, section: o.0.name, host: host, why: "from \(o.1)") }
+        do {
+            if let via = via {
+                up = try via.open(to: host ?? orig.ip, orig.port, resolver: resolver, timeout: cfg.connectTimeout + 4)
+                if !data.isEmpty { try sendAll(up, data) }
+                line += " mode=tunnel"
+            } else {
+                up = try tcpConnect(orig.ip, orig.port, timeout: cfg.connectTimeout + 2)
+                if !data.isEmpty {
+                    let mode = try desyncSend(up: up, data: data, st: strat, inj: inj, dst: orig.ip, dport: orig.port)
+                    line += " mode=\(mode)"
+                    if mode == "desync" { stats.addDesync() }
+                }
+            }
+            let (u, d, e) = relay(c, up, watch: auto != nil && via == nil)
+            line += " up=\(u + data.count) down=\(d)"
+            if e == "noreply" || e == "stall", let h = host, auto != nil {
+                cap.autoFailed(h, withDesync: auto == "desync", how: e, bytes: d)
+                err = e
+            } else if !e.isEmpty {
+                err = e
+            }
+        } catch {
+            err = "\(error)"
+            stats.addError()
+        }
+    }
+
+    private func listenSocket(_ ip: String, _ port: UInt16) throws -> Int32 {
         let ls = socket(AF_INET, SOCK_STREAM, 0)
         if ls < 0 { throw NetError.sys("socket") }
         setOpt(ls, SOL_SOCKET, SO_REUSEADDR, 1)
-        guard var addr = sockaddrIn(cfg.listen, cfg.port) else { throw NetError(description: "bad listen address") }
+        guard var addr = sockaddrIn(ip, port) else { throw NetError(description: "bad listen address") }
         let br = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(ls, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
-        if br != 0 { throw NetError.sys("bind \(cfg.listen):\(cfg.port)") }
+        if br != 0 { let e = errno; close(ls); throw NetError.sys("bind \(ip):\(port)", e) }
         if listen(ls, 512) != 0 { throw NetError.sys("listen") }
+        return ls
+    }
+
+    private func acceptLoop(_ ls: Int32, _ handler: @escaping (Int32) -> Void) {
+        while true {
+            let c = accept(ls, nil, nil)
+            if c < 0 { if errno == EINTR || errno == ECONNABORTED { continue }; Thread.sleep(forTimeInterval: 0.05); continue }
+            setOpt(c, SOL_SOCKET, SO_NOSIGPIPE, 1)
+            let t = Thread { handler(c) }
+            t.stackSize = 512 * 1024
+            t.start()
+        }
+    }
+
+    /// Undo everything done to the system (pf rules). Called on SIGTERM / SIGINT.
+    func shutdown() {
+        capture?.shutdown()
+    }
+
+    func serve() throws {
+        let ls = try listenSocket(cfg.listen, cfg.port)
         Log.i("propusk-engine \(engineVersion) on \(cfg.listen):\(cfg.port), raw socket: \(inj.ok ? "ok" : "UNAVAILABLE (\(inj.error ?? "")) - run as root"), default strategy: \(defaultStrategy), \(cfg.all ? "all hosts" : "\(hostlist.domains.count) domains")")
+        if let cap = capture {
+            do {
+                let tls = try listenSocket("127.0.0.1", cfg.capturePort)
+                Thread.detachNewThread { self.acceptLoop(tls) { self.handleCaptured($0) } }
+                cap.pf.disable()                                  // leftovers of a previous run
+                cap.configure(hostlist.captureSections)
+                cap.start()
+            } catch {
+                Log.w("capture: \(error)")
+                capture = nil
+            }
+        }
         if let sys = sys {
             let v = hostlist.version
             DispatchQueue.global().async { sys.apply(version: v) }
@@ -487,13 +617,6 @@ final class Server {
                 }
             }
         }
-        while true {
-            let c = accept(ls, nil, nil)
-            if c < 0 { if errno == EINTR || errno == ECONNABORTED { continue }; Thread.sleep(forTimeInterval: 0.05); continue }
-            setOpt(c, SOL_SOCKET, SO_NOSIGPIPE, 1)
-            let t = Thread { self.handle(c) }
-            t.stackSize = 512 * 1024
-            t.start()
-        }
+        acceptLoop(ls) { self.handle($0) }
     }
 }

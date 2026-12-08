@@ -14,6 +14,8 @@ networksetup -listallnetworkservices | tail -n +2 | sed 's/^\*//' | while IFS= r
   fi
 done
 launchctl bootout "system/$LABEL" 2>/dev/null
+pfctl -a com.apple/propusk -F all 2>/dev/null
+pfctl -a com.apple/propusk -t propusk_cap -T kill 2>/dev/null
 rm -f "$PLIST"
 rm -rf "$APP"
 echo ok

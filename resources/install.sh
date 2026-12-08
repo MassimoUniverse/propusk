@@ -16,6 +16,7 @@ USER_HOME=$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory 2>/dev/null | awk 
 
 # stop whatever ran before: an older Propusk, or the same tool under its old name (Obhod)
 launchctl bootout "system/$LABEL" 2>/dev/null
+pfctl -a com.apple/propusk -F all 2>/dev/null      # capture rules of a previous version, if it died uncleanly
 for old in local.obhod; do
   launchctl bootout "system/$old" 2>/dev/null
   launchctl bootout "gui/$USER_UID/$old" 2>/dev/null
@@ -45,6 +46,13 @@ else
   [ -f "$APP/hostlist.txt" ] && mv -f "$APP/hostlist.txt" "$APP/hostlist.old.txt"
   cp -f "$RES/hostlist.txt" "$APP/hostlist.txt"
 fi
+# new in 1.3: Linken Sphere is captured by program name. Add the group to an existing list once,
+# and only on a Mac that has the program.
+if [ -d "/Applications/Linken Sphere 2.app" ] && ! grep -q '^\[linken\]' "$APP/hostlist.txt"; then
+  awk '/^# Linken Sphere:/{f=1} f' "$RES/hostlist.txt" > "$APP/.linken.tmp"
+  if [ -s "$APP/.linken.tmp" ]; then printf '\n' >> "$APP/hostlist.txt"; cat "$APP/.linken.tmp" >> "$APP/hostlist.txt"; fi
+  rm -f "$APP/.linken.tmp"
+fi
 chown "$USER_NAME" "$APP/hostlist.txt"
 chmod 600 "$APP/hostlist.txt"   # may hold upstream proxy passwords (via=)
 
@@ -61,6 +69,7 @@ cat > "$PLIST" <<EOF
     <string>--hostlist</string><string>$APP/hostlist.txt</string>
     <string>--state</string><string>$APP/state.json</string>
     <string>--manage-proxy</string>
+    <string>--capture-port</string><string>1081</string>
     <string>--logfile</string><string>$LOG</string>
   </array>
   <key>RunAtLoad</key><true/>

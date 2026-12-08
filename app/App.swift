@@ -96,6 +96,9 @@ struct MenuView: View {
             if m.needsUpdate {
                 Button("Обновить службу до \(m.bundledVersion)") { m.install() }.disabled(m.busy != nil)
             }
+            if let cap = m.status?.capture, !cap.apps.isEmpty {
+                captureLine(cap)
+            }
 
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(m.groups) { g in
@@ -113,6 +116,19 @@ struct MenuView: View {
                     .help("Перебирает способы обхода для каждой группы сайтов и запоминает рабочий. Занимает 1–3 минуты.")
             }
             .disabled(m.busy != nil)
+        }
+    }
+
+    /// Programs that ignore the system proxy and are captured at the system level.
+    @ViewBuilder private func captureLine(_ cap: CaptureStatus) -> some View {
+        let names = cap.apps.joined(separator: ", ")
+        if !cap.error.isEmpty || cap.self_test == "FAILED" {
+            Label("Перехват программ (\(names)) не работает — см. журнал.", systemImage: "exclamationmark.triangle")
+                .font(.caption).foregroundStyle(.orange)
+        } else if cap.active {
+            Label(cap.running.isEmpty ? "Перехват программ готов: \(names)" : "Перехватываю: \(cap.running.joined(separator: ", "))",
+                  systemImage: "arrow.triangle.merge")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 

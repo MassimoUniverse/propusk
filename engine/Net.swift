@@ -162,8 +162,50 @@ func localAddress(_ fd: Int32) -> (String, UInt16)? {
     return (String(cString: buf), UInt16(bigEndian: a.sin_port))
 }
 
+func peerAddress(_ fd: Int32) -> (String, UInt16)? {
+    var a = sockaddr_in()
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let r = withUnsafeMutablePointer(to: &a) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &len) }
+    }
+    guard r == 0 else { return nil }
+    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+    inet_ntop(AF_INET, &a.sin_addr, &buf, socklen_t(buf.count))
+    return (String(cString: buf), UInt16(bigEndian: a.sin_port))
+}
+
+/// Follows the framing of a TLS stream to tell whether it has stopped in the middle of a record.
+struct TLSRecordTracker {
+    private var header = [UInt8]()
+    private var need = 0             // bytes of the current record still to come
+    private(set) var valid = true    // false once the stream turned out not to be TLS
+    var midRecord: Bool { valid && (need > 0 || !header.isEmpty) }
+
+    mutating func feed(_ p: UnsafeRawPointer, _ n: Int) {
+        guard valid else { return }
+        var i = 0
+        while i < n {
+            if need > 0 {
+                let k = min(need, n - i)
+                need -= k; i += k
+                continue
+            }
+            header.append(p.load(fromByteOffset: i, as: UInt8.self)); i += 1
+            if header.count == 5 {
+                let len = Int(header[3]) << 8 | Int(header[4])
+                if !(20...24).contains(header[0]) || header[1] != 3 || len > 18432 { valid = false; return }
+                need = len
+                header.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+}
+
 /// Shuffle bytes between two sockets until both sides close. Returns (client->up, up->client, error).
-func relay(_ a: Int32, _ b: Int32, idle: Int32 = 900) -> (Int, Int, String) {
+/// With `watch` (a TLS connection sent as is), two ways the DPI kills connections are reported instead of
+/// waited out: "noreply" — the server never answered the ClientHello; "stall" — the server's stream stopped
+/// in the middle of a TLS record (the "freezes after 16 KB" throttling).
+func relay(_ a: Int32, _ b: Int32, idle: Int32 = 900, watch: Bool = false) -> (Int, Int, String) {
     var fds = [pollfd(fd: a, events: Int16(POLLIN), revents: 0),
                pollfd(fd: b, events: Int16(POLLIN), revents: 0)]
     var open = [true, true]
@@ -171,12 +213,22 @@ func relay(_ a: Int32, _ b: Int32, idle: Int32 = 900) -> (Int, Int, String) {
     let bufSize = 256 * 1024
     let buf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 16)
     defer { buf.deallocate() }
+    var tls = TLSRecordTracker()
+    let started = Date()
+    var lastDown = started, lastAny = started
     while open[0] || open[1] {
         for i in 0..<2 { fds[i].events = open[i] ? Int16(POLLIN) : 0; fds[i].revents = 0 }
-        let timeoutMs = (open[0] && open[1] ? idle : 30) * 1000
-        let r = poll(&fds, 2, timeoutMs)
+        let limit = Double(open[0] && open[1] ? idle : 30)
+        let r = poll(&fds, 2, watch ? 1000 : Int32(limit * 1000))
         if r < 0 { if errno == EINTR { continue }; return (count[0], count[1], "poll") }
-        if r == 0 { break }
+        if r == 0 {
+            if !watch { break }
+            let now = Date()
+            if count[1] == 0 && now.timeIntervalSince(started) > 6 { return (count[0], count[1], "noreply") }
+            if tls.midRecord && now.timeIntervalSince(lastDown) > 5 { return (count[0], count[1], "stall") }
+            if now.timeIntervalSince(lastAny) > limit { break }
+            continue
+        }
         for i in 0..<2 where open[i] && fds[i].revents != 0 {
             let src = fds[i].fd, dst = fds[1 - i].fd
             let n = recv(src, buf, bufSize, 0)
@@ -187,9 +239,17 @@ func relay(_ a: Int32, _ b: Int32, idle: Int32 = 900) -> (Int, Int, String) {
             if n == 0 {
                 open[i] = false
                 // client gave up and the server never answered: nothing more to wait for
-                if i == 0 && count[1] == 0 { return (count[0], count[1], "") }
+                // (a client that waited a few seconds first was refused an answer; one that left at once
+                // just changed its mind, e.g. a browser's spare connection)
+                if i == 0 && count[1] == 0 {
+                    return (count[0], count[1], watch && Date().timeIntervalSince(started) > 3 ? "noreply" : "")
+                }
                 shutdown(dst, SHUT_WR)
                 continue
+            }
+            if watch {
+                lastAny = Date()
+                if i == 1 { lastDown = lastAny; tls.feed(UnsafeRawPointer(buf), n) }
             }
             var off = 0
             while off < n {

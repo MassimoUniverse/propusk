@@ -15,6 +15,7 @@ func usage() -> Never {
           --all                desync every host, not only the hostlist
           --state FILE         where to keep on/off state
           --manage-proxy       set the system PAC proxy on all interfaces (root)
+          --capture-port N     transparent port for programs listed with app= (root, uses pf)
           --logfile FILE       log here (rotated at 2 MB) instead of stderr
       -v, --verbose
     """)
@@ -31,6 +32,7 @@ while !args.isEmpty {
     case "--all": cfg.all = true
     case "--state": cfg.stateFile = val()
     case "--manage-proxy": cfg.manageSystemProxy = true
+    case "--capture-port": cfg.capturePort = UInt16(val()) ?? 0
     case "--logfile": Log.path = val()
     case "--first-wait": cfg.firstWait = Double(val()) ?? 2
     case "--connect-timeout": cfg.connectTimeout = Double(val()) ?? 4
@@ -46,6 +48,15 @@ if getrlimit(RLIMIT_NOFILE, &rl) == 0 {
 }
 do {
     let server = try Server(cfg)
+    // launchd stops the service with SIGTERM: take the pf rules down before leaving
+    var sources = [DispatchSourceSignal]()
+    for sig in [SIGTERM, SIGINT] {
+        signal(sig, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+        src.setEventHandler { server.shutdown(); exit(0) }
+        src.resume()
+        sources.append(src)
+    }
     try server.serve()
 } catch {
     Log.w("fatal: \(error)")
