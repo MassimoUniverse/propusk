@@ -2,7 +2,8 @@
 # Builds Propusk.app (Apple Silicon + Intel) and Propusk-<version>.dmg into ./build
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION=$(grep -o 'engineVersion = "[^"]*"' engine/Server.swift | cut -d'"' -f2)
+VERSION=$(grep -o 'appVersion = "[^"]*"' app/Model.swift | cut -d'"' -f2)          # the app
+ENGINE_VERSION=$(grep -o 'engineVersion = "[^"]*"' engine/Server.swift | cut -d'"' -f2)   # the service
 B=build
 APP="$B/Propusk.app"
 DMG="$B/Propusk-$VERSION.dmg"
@@ -63,4 +64,4 @@ cp resources/README-dmg.txt "$B/dmg/Как установить.txt"
 hdiutil create -volname "Пропуск $VERSION" -srcfolder "$B/dmg" -ov -format UDZO "$DMG" >/dev/null 2>&1
 rm -rf "$B/dmg"
 ls -la "$DMG"
-echo "done: $APP, $DMG (version $VERSION)"
+echo "done: $APP, $DMG (app $VERSION, service $ENGINE_VERSION)"

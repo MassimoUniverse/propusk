@@ -179,6 +179,8 @@ struct MenuView: View {
     private var heroSubtitle: String {
         switch m.stage {
         case .on:
+            if m.outage == .offline { return "Интернет не отвечает" }
+            if m.outage == .providerBlock { return "Провайдер временно блокирует обход" }
             if !m.failingGroups.isEmpty { return "Часть сайтов не открывается" }
             if m.checking { return "Проверяю сайты" }
             return m.checkedAll ? "Все сайты открываются" : "Сайты из списка идут в обход блокировок"
@@ -189,7 +191,7 @@ struct MenuView: View {
 
     private var heroTint: Color {
         switch m.stage {
-        case .on: return m.failingGroups.isEmpty ? .green : .orange
+        case .on: return m.failingGroups.isEmpty && m.outage == .none ? .green : .orange
         case .off: return .secondary
         default: return .red
         }
@@ -199,9 +201,13 @@ struct MenuView: View {
         HStack(spacing: 8) {
             ProgressView().controlSize(.small)
             Text(text).font(.callout).foregroundStyle(.secondary).monospacedDigit()
-            Spacer()
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if m.picking {
+                Button("Остановить") { m.stopPicking() }.controlSize(.small)
+                    .help("Прервать подбор. Уже найденные настройки сохранятся, остальные не изменятся.")
+            }
         }
-        .accessibilityElement(children: .combine)
     }
 
     // ---- things that need attention ----
@@ -218,6 +224,14 @@ struct MenuView: View {
             notice("Не получается перехватывать программы (\(cap.apps.joined(separator: ", "))). Причина записана в журнале.",
                    symbol: "exclamationmark.triangle.fill", tint: .orange, action: ("Показать журнал", { m.openLog() }))
         }
+        if m.stage == .on && m.outage == .providerBlock && !m.picking {
+            notice("Интернет работает, но ни одна группа сайтов не открывается. Так бывает несколько минут, когда фильтр провайдера блокирует обход целиком. Настройки менять не нужно — Пропуск сам проверяет раз в минуту.",
+                   symbol: "clock.badge.exclamationmark.fill", tint: .orange, action: ("Проверить сейчас", { m.checkAll() }))
+        }
+        if m.stage == .on && m.outage == .offline && !m.picking {
+            notice("Не отвечают ни заблокированные, ни обычные сайты. Проверьте подключение к сети — Пропуск здесь ни при чём.",
+                   symbol: "wifi.exclamationmark", tint: .orange, action: ("Проверить сейчас", { m.checkAll() }))
+        }
         if let msg = m.message { notice(msg, error: m.messageIsError) { m.message = nil } }
     }
 
@@ -232,7 +246,7 @@ struct MenuView: View {
             Image(systemName: symbol).foregroundStyle(tint).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 8) {
                 Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
-                if let a = action { Button(a.0, action: a.1).disabled(m.busy != nil) }
+                if let a = action { Button(a.0, action: a.1).disabled(m.busy != nil || m.checking) }
             }
             Spacer(minLength: 0)
             if let d = dismiss {
@@ -308,12 +322,12 @@ struct MenuView: View {
             }
             .buttonStyle(.plain)
             .accessibilityHint(open ? "Свернуть список сайтов группы" : "Показать сайты группы")
-            if !failed.isEmpty && !open {
+            if !failed.isEmpty && !open && m.outage == .none {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("Не открылись: \(failed.map { $0.host }.joined(separator: ", "))")
+                    Text("Не открылись: \(failed.map { $0.label }.joined(separator: ", "))")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     Spacer(minLength: 0)
-                    if !g.tunnel {
+                    if !g.tunnel && m.outage == .none {
                         Button("Подобрать") { m.pick(only: g.id) }
                             .buttonStyle(.link).font(.caption).disabled(m.busy != nil || m.checking)
                             .help("Перебрать способы обхода для этой группы и запомнить рабочий")
@@ -371,14 +385,14 @@ struct MenuView: View {
                     .font(.caption).foregroundStyle(.secondary).lineLimit(4).fixedSize(horizontal: false, vertical: true)
             }
             if !failed.isEmpty {
-                Text("Не открылись: \(failed.map { $0.host }.joined(separator: ", "))")
+                Text("Не открылись: \(failed.map { $0.label }.joined(separator: ", "))")
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
             }
             if m.stage == .on && !g.probes.isEmpty && !g.tunnel {
                 HStack(spacing: 12) {
                     Button("Проверить группу") { m.checkGroup(g.id) }
                     Button("Подобрать настройки для неё") { m.pick(only: g.id) }
-                        .help("Перебирает способы обхода для этой группы и запоминает рабочий")
+                        .help("Если группа не открывается: перебирает способы обхода и запоминает рабочий. Работающие настройки не трогает.")
                 }
                 .buttonStyle(.link).font(.caption).disabled(m.busy != nil || m.checking)
             }
@@ -489,11 +503,11 @@ struct MenuView: View {
             if m.stage == .on {
                 let pickButton = Button("Подобрать настройки") { m.pick() }
                     .disabled(m.busy != nil || m.checking)
-                    .help("Если что-то не открывается: Пропуск переберёт способы обхода и запомнит рабочие. Занимает 1–3 минуты.")
-                if m.failingGroups.isEmpty { pickButton } else { pickButton.buttonStyle(.borderedProminent) }
+                    .help("Если что-то не открывается: Пропуск проверит каждую группу и для неработающих переберёт способы обхода. То, что работает, не меняется.")
+                if m.failingGroups.isEmpty || m.outage != .none { pickButton } else { pickButton.buttonStyle(.borderedProminent) }
             }
             Spacer()
-            if let v = m.status?.version { Text("Версия \(v)").font(.caption).foregroundStyle(.tertiary).monospacedDigit() }
+            Text("Версия \(appVersion)").font(.caption).foregroundStyle(.tertiary).monospacedDigit()
             moreMenu
         }
     }

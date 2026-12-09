@@ -8,30 +8,37 @@ let logPath = "/Library/Logs/Propusk.log"
 let daemonPlist = "/Library/LaunchDaemons/local.propusk.plist"
 let proxyBase = "http://127.0.0.1:1080"
 
-/// Strategies tried by «Подобрать», best first. The group's current one is always tried first.
+/// Version of the menu app. The service has its own version (engineVersion) and is reinstalled only
+/// when that one changes.
+let appVersion = "1.4.1"
+
+/// Ways of getting through tried by «Подобрать настройки», most dependable first. The list is kept short on
+/// purpose: every attempt that the provider's filter sees through can make it block the address for a while.
 let candidateStrategies = [
     "fake_badseq_md5_splitkw_tlsreckw",
-    "splitkw_tlsreckw",
-    "fake_badseq_md5",
-    "seqovl568_blob4pda",                       // zapret 2.0 "general": fake start of stream for a whitelisted site
+    "fake_badseq_md5_blob4pda_splitkw_tlsreckw",
+    "seqovl568_blob4pda_splitkw_tlsreckw",      // zapret 2.0: fake start of stream for a whitelisted site
     "fake_badseq_md5_blob4pda",
-    "seqovl652_blobgoogle_split2",              // zapret 2.0 "ALT2"
-    "fake_badseq_md5_blobsferum",
-    "seqovl568_blob4pda_splitkw_tlsreckw",
+    "fake_badseq_md5",
+    "seqovl568_blob4pda",
     "fake_md5_splitkw_tlsreckw",
     "fake_badseq_splitkw_tlsreckw",
     "fake_badsum_splitkw_tlsreckw",
-    "fake_md5",
-    "fake_badsum",
-    "splitsld_tlsrecsld",
-    "fsplit_md5_splitkw",
+    "fake_badseq_md5_blobsferum",
+    "seqovl652_blobgoogle_split2",
+    "splitkw_tlsreckw",
     "fake_ttl4_splitkw_tlsreckw",
     "fake_ttl6_splitkw_tlsreckw",
-    "fake_ttl8_splitkw_tlsreckw",
-    "fake_ttl5_rep3_disorder_splitkw",
-    "split1_tlsrec1_splitkw_tlsreckw",
-    "disorder_splitkw",
 ]
+
+/// An ordinary site nobody blocks, fetched through the service without any tricks: tells "the internet is
+/// down" from "the bypass is being blocked".
+let controlURL = "https://www.apple.com/library/test/success.html"
+
+/// rr4---sn-xxxx.googlevideo.com — a YouTube video cache. The site opening says nothing about these.
+func isVideoNode(_ host: String) -> Bool {
+    host.range(of: #"^rr[0-9]+---sn-[a-z0-9-]+\.googlevideo\.com$"#, options: .regularExpression) != nil
+}
 
 // MARK: - data from the service
 
@@ -130,6 +137,8 @@ struct ProbeResult: Identifiable {
     let ok: Bool
     var id: String { url }
     var host: String { URL(string: url)?.host ?? url }
+    /// How the address is named in the menu.
+    var label: String { isVideoNode(host) ? "видеосервер YouTube" : host }
 }
 
 enum CheckState {
@@ -239,6 +248,12 @@ final class Model: ObservableObject {
     @Published var checks: [String: CheckState] = [:]
     @Published var checking = false
     @Published var lastCheck: Date?
+    /// Everything failing at once is not a settings problem.
+    enum Outage { case none, offline, providerBlock }
+    @Published var outage: Outage = .none
+    @Published var picking = false
+    private var pickTask: Task<Void, Never>?
+    private var autoChecks = 0
     @Published var recent: [RecentItem] = []
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
     @Published var bundledVersion = ""
@@ -284,7 +299,7 @@ final class Model: ObservableObject {
     }
     var iconName: String {
         switch stage {
-        case .on: return failingGroups.isEmpty ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
+        case .on: return failingGroups.isEmpty && outage == .none ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
         case .off: return "shield.slash"
         case .notResponding: return "exclamationmark.shield"
         case .notInstalled, .loading: return "shield"
@@ -325,6 +340,12 @@ final class Model: ObservableObject {
         Task {
             guard let d = await api("/api/recent", method: "GET"),
                   let rows = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return }
+            // the newest video cache YouTube has sent this Mac to becomes part of the YouTube check
+            if let node = rows.reversed().first(where: { isVideoNode($0["host"] as? String ?? "") && ($0["down"] as? Int ?? 0) > 200_000 })
+                ?? rows.reversed().first(where: { isVideoNode($0["host"] as? String ?? "") && ($0["down"] as? Int ?? 0) > 0 }),
+               let h = node["host"] as? String {
+                UserDefaults.standard.set(h, forKey: "videoNode")
+            }
             var seen = Set<String>(), out = [RecentItem]()
             for r in rows.reversed() {
                 guard let host = r["host"] as? String, !host.isEmpty, r["strategy"] as? String != "none" || r["app"] != nil,
@@ -523,9 +544,20 @@ final class Model: ObservableObject {
     }
 
     // ---- «Проверить» ----
+    /// What a check opens for a group. For YouTube that includes a real video server: the site and the
+    /// video are filtered differently, and a setting can open one without the other.
+    func probes(for g: SiteGroup) -> [String] {
+        var list = g.probes
+        if g.id == "youtube", let node = UserDefaults.standard.string(forKey: "videoNode"), isVideoNode(node) {
+            list.append("https://\(node)/generate_204")
+        }
+        return list
+    }
+
     private func runProbes(_ g: SiteGroup, strategy: String? = nil, timeout: Int = 10) async -> [ProbeResult] {
-        await withTaskGroup(of: ProbeResult.self, returning: [ProbeResult].self) { tg in
-            for u in g.probes { tg.addTask { ProbeResult(url: u, ok: await probe(u, strategy: strategy, timeout: timeout)) } }
+        let urls = probes(for: g)
+        return await withTaskGroup(of: ProbeResult.self, returning: [ProbeResult].self) { tg in
+            for u in urls { tg.addTask { ProbeResult(url: u, ok: await probe(u, strategy: strategy, timeout: timeout)) } }
             var r = [ProbeResult]()
             for await x in tg { r.append(x) }
             return r.sorted { $0.url < $1.url }
@@ -533,20 +565,34 @@ final class Model: ObservableObject {
     }
 
     func checkAll() {
-        guard !isPreview, !checking else { return }
+        guard !isPreview, !checking, !picking else { return }
         loadGroups()
         let list = groups.filter { !$0.probes.isEmpty }
         guard !list.isEmpty else { return }
         checking = true
         for g in list { checks[g.id] = .running }
         Task {
+            async let control = probe(controlURL, strategy: nil, timeout: 8)
             await withTaskGroup(of: (String, [ProbeResult]).self) { tg in
                 for g in list { tg.addTask { (g.id, await self.runProbes(g)) } }
                 for await (id, res) in tg { checks[id] = .done(res) }
             }
+            let internet = await control
+            let nothingOpens = list.count >= 2 && list.allSatisfy { g in checks[g.id]?.results.contains { $0.ok } == false }
+            outage = !internet && nothingOpens ? .offline : (nothingOpens ? .providerBlock : .none)
             checking = false
             lastCheck = Date()
             loadRecent()
+            // an outage passes by itself: look again in a minute instead of asking the user to do something
+            if outage == .none {
+                autoChecks = 0
+            } else if autoChecks < 15 {
+                autoChecks += 1
+                Task {
+                    try? await Task.sleep(nanoseconds: 60_000_000_000)
+                    if self.outage != .none && self.stage == .on { self.checkAll() }
+                }
+            }
         }
     }
 
@@ -557,45 +603,84 @@ final class Model: ObservableObject {
     }
 
     // ---- «Подобрать настройки» ----
-    /// Try the known ways of getting through for every group (or one) and keep the first that opens all of
-    /// the group's test sites.
+    /// Find working settings for every group (or one). Careful by design: settings that work are never
+    /// replaced, a new way must open everything twice before it is saved, and if nothing opens at all the
+    /// settings stay as they are — that is an outage, not a wrong setting.
     func pick(only: String? = nil) {
+        guard pickTask == nil, !isPreview else { return }
         loadGroups()
         let list = groups.filter { !$0.probes.isEmpty && !$0.tunnel && (only == nil || $0.id == only) }
         guard !list.isEmpty else { say("Список сайтов не найден. Установите службу.", error: true); return }
         say(nil)
-        Task {
-            var good = [String](), bad = [String]()
+        picking = true
+        pickTask = Task {
+            defer { busy = nil; picking = false; pickTask = nil }
+            func allOK(_ r: [ProbeResult]) -> Bool { !r.isEmpty && r.allSatisfy { $0.ok } }
+            func pause(_ seconds: Double) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+
+            busy = "Проверяю связь с интернетом"
+            guard await probe(controlURL, strategy: nil, timeout: 8) else {
+                say("Интернет не отвечает, поэтому подбирать настройки сейчас бесполезно. Проверьте подключение к сети.", error: true)
+                return
+            }
+            var good = [String](), bad = [String](), changed = [String]()
             for g in list {
+                if Task.isCancelled { break }
                 checks[g.id] = .running
-                let cands = (g.strategy.isEmpty ? [] : [g.strategy]) + candidateStrategies.filter { $0 != g.strategy }
-                var best: (String, [ProbeResult])? = nil
-                for (n, s) in cands.enumerated() {
-                    busy = "\(g.title): способ \(n + 1) из \(cands.count)"
-                    let res = await runProbes(g, strategy: s, timeout: 8)
-                    let ok = res.filter { $0.ok }.count
-                    if ok > (best?.1.filter { $0.ok }.count ?? 0) { best = (s, res) }
-                    if ok == res.count { break }
+                busy = "\(g.title): проверяю текущие настройки"
+                var current = await runProbes(g)
+                if !allOK(current) {
+                    await pause(4)
+                    if Task.isCancelled { checks[g.id] = .done(current); break }
+                    current = await runProbes(g)
                 }
-                if let (s, res) = best {
-                    if s != g.strategy { writeStrategy(g, s) }
+                if allOK(current) {
+                    checks[g.id] = .done(current)
+                    good.append(g.title)
+                    continue
+                }
+                let cands = candidateStrategies.filter { $0 != g.strategy }
+                var chosen: (String, [ProbeResult])? = nil
+                for (n, s) in cands.enumerated() {
+                    if Task.isCancelled { break }
+                    busy = "\(g.title): способ \(n + 1) из \(cands.count)"
+                    if allOK(await runProbes(g, strategy: s, timeout: 8)) {
+                        let again = await runProbes(g, strategy: s, timeout: 8)      // one lucky pass is not enough
+                        if allOK(again) { chosen = (s, again); break }
+                    }
+                    await pause(1.5)
+                }
+                if let (s, res) = chosen {
+                    writeStrategy(g, s)
                     checks[g.id] = .done(res)
-                    if res.allSatisfy({ $0.ok }) { good.append(g.title) } else { bad.append(g.title) }
+                    good.append(g.title)
+                    changed.append(g.title)
                 } else {
-                    checks[g.id] = .done(g.probes.map { ProbeResult(url: $0, ok: false) })
+                    checks[g.id] = .done(current)          // nothing better found: the old settings stay
                     bad.append(g.title)
                 }
                 loadGroups()
             }
-            busy = nil
-            lastCheck = Date()
             _ = await api("/api/reload")
-            if bad.isEmpty {
-                say("Готово: всё открывается. Настройки сохранены.")
+            lastCheck = Date()
+            if Task.isCancelled {
+                say(changed.isEmpty ? "Подбор остановлен. Настройки не менялись." : "Подбор остановлен. Новые настройки сохранены для: \(changed.joined(separator: "; ")).")
+            } else if bad.isEmpty {
+                outage = .none
+                say(changed.isEmpty ? "Всё открывается, менять настройки не пришлось."
+                                    : "Готово: найдены новые настройки для: \(changed.joined(separator: "; ")). Всё открывается.")
+            } else if good.isEmpty && list.count >= 2 {
+                outage = .providerBlock
+                say("Сейчас не открывается ничего, ни одним способом. Так бывает, когда провайдер на несколько минут блокирует обход целиком. Настройки не менялись — подождите пять минут и нажмите «Проверить».", error: true)
             } else {
-                say("Не удалось открыть: \(bad.joined(separator: "; ")). Скорее всего, эти сайты заблокированы по адресу — для них нужен VPN." + (good.isEmpty ? "" : " Остальное работает."), error: true)
+                say("Не удалось открыть: \(bad.joined(separator: "; ")). Настройки для них не менялись. Если не откроются и позже, эти сайты заблокированы по адресу — для них нужен VPN.", error: true)
             }
         }
+    }
+
+    func stopPicking() {
+        pickTask?.cancel()
+        busy = "Останавливаю подбор"
     }
 
     // ---- files ----
@@ -656,6 +741,10 @@ final class Model: ObservableObject {
                       RecentItem(host: "www.instagram.com", when: now.addingTimeInterval(-65), ok: false, app: nil)]
             message = "Не удалось открыть: Instagram, Facebook, WhatsApp. Скорее всего, эти сайты заблокированы по адресу — для них нужен VPN. Остальное работает."
             messageIsError = true
+        case "blocked":
+            installed = true; status = st(enabled: true); groups = all; lastCheck = now.addingTimeInterval(-20)
+            for x in all { checks[x.id] = .done(x.probes.map { ProbeResult(url: $0, ok: false) }) }
+            outage = .providerBlock
         case "checking":
             installed = true; status = st(enabled: true); groups = all; checking = true
             for x in all { checks[x.id] = .running }
@@ -663,7 +752,8 @@ final class Model: ObservableObject {
             installed = true; status = st(enabled: true); groups = all; lastCheck = now.addingTimeInterval(-300)
             for x in all { checks[x.id] = ok(x) }
             checks["blocked"] = .running
-            busy = "Discord, X, rutracker: способ 3 из 21"
+            busy = "Discord, X, rutracker: способ 3 из 13"
+            picking = true
         default:   // "on"
             installed = true; status = st(enabled: true); groups = all; lastCheck = now.addingTimeInterval(-95)
             for x in all { checks[x.id] = ok(x) }
