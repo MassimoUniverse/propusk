@@ -209,6 +209,7 @@ final class Capture {
     /// DPI way, then switched to the program's strategy (and back, if the strategy is what breaks them).
     struct AutoHost { var desync: Bool; var flips: Int; var seen: Double }
     private var autoHosts = [String: AutoHost]()
+    private var resolvedNames = ""                    // what resolveDomains was last asked to cover
 
     init(server: Server, port: UInt16, statePath: String?) {
         self.server = server
@@ -282,9 +283,15 @@ final class Capture {
         let names = Set(secs.map { $0.name })
         let dropped = learned.filter { !names.contains($0.value.section) }.map { $0.key }
         for ip in dropped { learned[ip] = nil }
+        let lookups = secs.flatMap { $0.resolve.isEmpty ? $0.domains : $0.resolve }.sorted().joined(separator: " ")
+        let renamed = lookups != resolvedNames
+        resolvedNames = lookups
+        let was = active
         lock.unlock()
         evaluate()
         if !dropped.isEmpty { applyRules() }
+        // names added while capture is already on (a list edit, a feed update) get their addresses now
+        if was && renamed { DispatchQueue.global().async { self.resolveDomains() } }
     }
 
     /// Turn pf capture on or off depending on what the hostlist asks for and what is installed.
@@ -302,7 +309,15 @@ final class Capture {
                 return
             }
             Log.i("capture: on, \(n) known addresses, apps: \(sections.compactMap { $0.app }.joined(separator: ", "))")
-            DispatchQueue.global().async { self.runSelfTest(); self.resolveDomains() }
+            DispatchQueue.global().async {
+                self.runSelfTest()
+                // a table that misses addresses lets the very connection through that it exists to catch
+                var wait = 15.0
+                while !self.resolveDomains() && wait < 600 {
+                    Thread.sleep(forTimeInterval: wait)
+                    wait *= 2
+                }
+            }
         } else if !wanted && was {
             pf.disable()
             lock.lock(); active = false; suspects.removeAll(); strays.removeAll(); lock.unlock()
@@ -438,17 +453,22 @@ final class Capture {
     }
 
     /// Addresses of the sections' own domains go into the table up front, so that even the first
-    /// connection of a freshly started program is captured.
-    private func resolveDomains() {
+    /// connection of a freshly started program is captured. Returns false if some name did not resolve
+    /// (no network yet, right after boot): the caller tries again soon.
+    @discardableResult
+    private func resolveDomains(feedsToo: Bool = true) -> Bool {
         lock.lock(); let secs = sections; let on = active; lock.unlock()
-        guard on else { return }
-        for sec in secs {
-            for dom in sec.domains {
-                for ip in server.resolver.resolve(dom, allowSystem: false) {
-                    learn(ip: ip, section: sec.name, host: dom, why: "address of \(dom)")
-                }
+        guard on else { return true }
+        var ok = true
+        for sec in secs where feedsToo || sec.feed == nil {
+            // feed sections name what to look up themselves (one wildcard name per relay domain)
+            for name in (sec.resolve.isEmpty ? sec.domains : sec.resolve) {
+                let ips = server.resolver.resolve(name, allowSystem: false)
+                if ips.isEmpty { ok = false }
+                for ip in ips { learn(ip: ip, section: sec.name, host: name, why: "address of \(name)") }
             }
         }
+        return ok
     }
 
     /// Which capture section owns the process behind a redirected connection (by its local port).
@@ -504,7 +524,7 @@ final class Capture {
                 let tick = self.tick
                 if tick % 10 == 0 { self.server.hostlist.reload() }      // every 5 s: list edits apply to captured traffic too
                 if tick % 20 == 0 && self.dirty { self.save() }          // every 10 s
-                if tick % 600 == 0 { self.resolveDomains() }             // every 5 min
+                if tick % 600 == 0 { self.resolveDomains(feedsToo: tick % 3600 == 0) }   // every 5 min; feeds every 30
                 Thread.sleep(forTimeInterval: 0.5)
             }
         }

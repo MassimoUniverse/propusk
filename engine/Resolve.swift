@@ -121,11 +121,12 @@ final class Resolver {
 
 /// File format:
 ///   # comment
-///   [section] [strategy] [test=url,url] [via=socks5://…] [app="Process Name"] [capture]
+///   [section] [strategy] [test=url,url] [via=socks5://…] [app="Process Name"] [capture] [feed=name]
 ///   domain [strategy] [ip=1.2.3.4,other.host]
 /// app=  — a program that ignores the system proxy: its connections are captured transparently and get
 ///         the section's strategy (the name is matched as a prefix of the process name)
 /// capture — capture connections to the section's domains transparently even without a program
+/// feed=  — the section's domains come from a built-in, self-updating list (see Feeds.swift)
 /// A domain covers its subdomains. ip= lists addresses (or hostnames resolved via DoH) to try
 /// before the domain's own DNS answer — for services whose own IPs are blocked.
 final class Hostlist {
@@ -136,8 +137,14 @@ final class Hostlist {
         var via: Upstream?
         var app: String?
         var capture = false
+        var feed: String?
         var domains = [String]()
+        /// Names to look up for the capture table when they differ from the domains themselves.
+        var resolve = [String]()
     }
+    /// Domains of a feed section: what to match and what to resolve. Set by Feeds before the first reload.
+    var feedProvider: ((String) -> (domains: [String], resolve: [String])?)?
+    var feedNames: [String] { lock.lock(); defer { lock.unlock() }; return sections.compactMap { $0.feed } }
     let path: String?
     private(set) var entries = [String: Entry]()
     private var sections = [Section]()
@@ -168,13 +175,18 @@ final class Hostlist {
     }
 
     var domains: [String] { lock.lock(); defer { lock.unlock() }; return entries.keys.sorted() }
+    /// Domains that browsers should send through the proxy (held hosts are caught by the capture instead).
+    var proxyDomains: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return entries.filter { $0.value.strategy?.hold != true }.keys.sorted()
+    }
     var version: Int { Int(mtime?.timeIntervalSince1970 ?? 0) }
 
-    func reload() {
+    func reload(force: Bool = false) {
         guard let path = path,
               let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let m = attrs[.modificationDate] as? Date else { return }
-        if m == mtime { return }
+        if m == mtime && !force { return }
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return }
         var out = [String: Entry]()
         var secStrategy: Strategy? = nil
@@ -199,12 +211,25 @@ final class Hostlist {
                         if a.count >= 3 { sec.app = a } else { Log.w("\(path):\(n + 1): app= name is too short") }
                     } else if p == "capture" {
                         sec.capture = true
+                    } else if p.hasPrefix("feed=") {
+                        sec.feed = String(p.dropFirst(5)).lowercased()
                     } else if !p.contains("=") {
                         do { secStrategy = try Strategy(p) } catch { Log.w("\(path):\(n + 1): \(error)") }
                     }
                 }
                 sec.strategy = secStrategy
                 sec.via = secVia
+                if let f = sec.feed {
+                    if let fd = feedProvider?(f) {
+                        for d in fd.domains where out[d] == nil {
+                            out[d] = Entry(strategy: secStrategy, pins: [], section: secName, via: secVia)
+                            sec.domains.append(d)
+                        }
+                        sec.resolve = fd.resolve
+                    } else if feedProvider != nil {
+                        Log.w("\(path):\(n + 1): unknown feed: \(f)")
+                    }
+                }
                 secs.append(sec)
                 continue
             }
@@ -224,7 +249,10 @@ final class Hostlist {
                 }
             }
             out[dom] = Entry(strategy: strat ?? secStrategy, pins: pins, section: secName, via: via ?? secVia)
-            if !secs.isEmpty { secs[secs.count - 1].domains.append(dom) }
+            if !secs.isEmpty {
+                secs[secs.count - 1].domains.append(dom)
+                if !secs[secs.count - 1].resolve.isEmpty { secs[secs.count - 1].resolve.append(dom) }
+            }
         }
         lock.lock()
         entries = out

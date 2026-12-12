@@ -36,6 +36,8 @@ while !args.isEmpty {
     case "--logfile": Log.path = val()
     case "--first-wait": cfg.firstWait = Double(val()) ?? 2
     case "--connect-timeout": cfg.connectTimeout = Double(val()) ?? 4
+    case "--fallback": cfg.fallback = val()
+    case "--hello-wait": cfg.helloWait = Double(val()) ?? 2.5
     case "-v", "--verbose": Log.level = .debug
     case "--version": print(engineVersion); exit(0)
     default: usage()

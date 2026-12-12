@@ -53,6 +53,20 @@ if [ -d "/Applications/Linken Sphere 2.app" ] && ! grep -q '^\[linken\]' "$APP/h
   if [ -s "$APP/.linken.tmp" ]; then printf '\n' >> "$APP/hostlist.txt"; cat "$APP/.linken.tmp" >> "$APP/hostlist.txt"; fi
   rm -f "$APP/.linken.tmp"
 fi
+# new in 1.5: on every start TG WS Proxy (a Telegram proxy) makes one request that makes the provider choke
+# the whole bypass for five minutes. A helper group keeps that request on the Mac. Added once, and only
+# where that program is present (the menu app adds it too if the program is installed later).
+if { [ -d "/Applications/TG WS Proxy.app" ] || { [ -n "$USER_HOME" ] && { [ -d "$USER_HOME/Applications/TG WS Proxy.app" ] || [ -d "$USER_HOME/Library/Application Support/TgWsProxy" ]; }; }; } \
+   && ! grep -q '^\[tgwsproxy\]' "$APP/hostlist.txt"; then
+  cat >> "$APP/hostlist.txt" <<'EOT'
+
+# TG WS Proxy (прокси для Telegram) при каждом запуске один раз пробует запасной канал через Cloudflare.
+# Провайдер в ответ на такой запрос на 5 минут глушит весь обход. Пропуск не выпускает этот запрос
+# наружу, а TG WS Proxy через 3 секунды сам переходит на обычный канал, как и раньше.
+# Адреса берутся из списка самого TG WS Proxy и обновляются сами.
+[tgwsproxy] hold capture feed=tgwsproxy
+EOT
+fi
 chown "$USER_NAME" "$APP/hostlist.txt"
 chmod 600 "$APP/hostlist.txt"   # may hold upstream proxy passwords (via=)
 

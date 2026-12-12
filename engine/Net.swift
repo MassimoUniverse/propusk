@@ -201,6 +201,45 @@ struct TLSRecordTracker {
     }
 }
 
+enum HelloReply { case answered, silent, clientGone, clientData }
+
+/// After the client's first payload went upstream: did the server say anything within `timeout`?
+/// Nothing is consumed from either socket.
+func waitReply(up: Int32, client: Int32, timeout: Double) -> HelloReply {
+    let deadline = Date().addingTimeInterval(timeout)
+    var fds = [pollfd(fd: up, events: Int16(POLLIN), revents: 0),
+               pollfd(fd: client, events: Int16(POLLIN), revents: 0)]
+    while true {
+        let left = deadline.timeIntervalSinceNow
+        if left <= 0 { return .silent }
+        fds[0].revents = 0; fds[1].revents = 0
+        let r = poll(&fds, 2, Int32(left * 1000) + 1)
+        if r < 0 { if errno == EINTR { continue }; return .answered }
+        if r == 0 { return .silent }
+        if fds[0].revents != 0 { return .answered }          // data, a reset or a close: relay sorts it out
+        if fds[1].revents != 0 {
+            var b: UInt8 = 0
+            return recv(client, &b, 1, MSG_PEEK) > 0 ? .clientData : .clientGone
+        }
+    }
+}
+
+/// Keep a connection open without answering it until the other side gives up (or `max` seconds pass).
+func waitClose(_ fd: Int32, max: Double) {
+    let deadline = Date().addingTimeInterval(max)
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let left = deadline.timeIntervalSinceNow
+        if left <= 0 { return }
+        var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let r = poll(&p, 1, Int32(left * 1000) + 1)
+        if r < 0 { if errno == EINTR { continue }; return }
+        if r == 0 { return }
+        let n = buf.withUnsafeMutableBytes { recv(fd, $0.baseAddress!, 4096, 0) }
+        if n <= 0 { return }
+    }
+}
+
 /// Shuffle bytes between two sockets until both sides close. Returns (client->up, up->client, error).
 /// With `watch` (a TLS connection sent as is), two ways the DPI kills connections are reported instead of
 /// waited out: "noreply" — the server never answered the ClientHello; "stall" — the server's stream stopped

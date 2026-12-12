@@ -181,6 +181,7 @@ struct MenuView: View {
         case .on:
             if m.outage == .offline { return "Интернет не отвечает" }
             if m.outage == .providerBlock { return "Провайдер временно блокирует обход" }
+            if m.strict { return "Провайдер усилил фильтр, работает запасной способ" }
             if !m.failingGroups.isEmpty { return "Часть сайтов не открывается" }
             if m.checking { return "Проверяю сайты" }
             return m.checkedAll ? "Все сайты открываются" : "Сайты из списка идут в обход блокировок"
@@ -191,7 +192,7 @@ struct MenuView: View {
 
     private var heroTint: Color {
         switch m.stage {
-        case .on: return m.failingGroups.isEmpty && m.outage == .none ? .green : .orange
+        case .on: return m.failingGroups.isEmpty && m.calm ? .green : .orange
         case .off: return .secondary
         default: return .red
         }
@@ -224,7 +225,11 @@ struct MenuView: View {
             notice("Не получается перехватывать программы (\(cap.apps.joined(separator: ", "))). Причина записана в журнале.",
                    symbol: "exclamationmark.triangle.fill", tint: .orange, action: ("Показать журнал", { m.openLog() }))
         }
-        if m.stage == .on && m.outage == .providerBlock && !m.picking {
+        if m.strict && m.outage != .offline {
+            let min = max(1, ((m.status?.strict_left ?? 0) + 59) / 60)
+            notice("Провайдер на несколько минут усилил фильтр (осталось около \(min) мин). Пропуск сам перешёл на запасной способ: YouTube работает, а Discord, X и некоторые другие сайты могут открываться не полностью. Делать ничего не нужно.",
+                   symbol: "clock.badge.exclamationmark.fill", tint: .orange, action: ("Проверить сейчас", { m.checkAll() }))
+        } else if m.stage == .on && m.outage == .providerBlock && !m.picking {
             notice("Интернет работает, но ни одна группа сайтов не открывается. Так бывает несколько минут, когда фильтр провайдера блокирует обход целиком. Настройки менять не нужно — Пропуск сам проверяет раз в минуту.",
                    symbol: "clock.badge.exclamationmark.fill", tint: .orange, action: ("Проверить сейчас", { m.checkAll() }))
         }
@@ -322,12 +327,12 @@ struct MenuView: View {
             }
             .buttonStyle(.plain)
             .accessibilityHint(open ? "Свернуть список сайтов группы" : "Показать сайты группы")
-            if !failed.isEmpty && !open && m.outage == .none {
+            if !failed.isEmpty && !open && m.calm {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text("Не открылись: \(failed.map { $0.label }.joined(separator: ", "))")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     Spacer(minLength: 0)
-                    if !g.tunnel && m.outage == .none {
+                    if !g.tunnel && m.calm {
                         Button("Подобрать") { m.pick(only: g.id) }
                             .buttonStyle(.link).font(.caption).disabled(m.busy != nil || m.checking)
                             .help("Перебрать способы обхода для этой группы и запомнить рабочий")
@@ -504,7 +509,7 @@ struct MenuView: View {
                 let pickButton = Button("Подобрать настройки") { m.pick() }
                     .disabled(m.busy != nil || m.checking)
                     .help("Если что-то не открывается: Пропуск проверит каждую группу и для неработающих переберёт способы обхода. То, что работает, не меняется.")
-                if m.failingGroups.isEmpty || m.outage != .none { pickButton } else { pickButton.buttonStyle(.borderedProminent) }
+                if m.failingGroups.isEmpty || !m.calm { pickButton } else { pickButton.buttonStyle(.borderedProminent) }
             }
             Spacer()
             Text("Версия \(appVersion)").font(.caption).foregroundStyle(.tertiary).monospacedDigit()

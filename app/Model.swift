@@ -10,7 +10,7 @@ let proxyBase = "http://127.0.0.1:1080"
 
 /// Version of the menu app. The service has its own version (engineVersion) and is reinstalled only
 /// when that one changes.
-let appVersion = "1.4.1"
+let appVersion = "1.5.0"
 
 /// Ways of getting through tried by «Подобрать настройки», most dependable first. The list is kept short on
 /// purpose: every attempt that the provider's filter sees through can make it block the address for a while.
@@ -55,6 +55,9 @@ struct EngineStatus: Decodable {
     let errors: Int
     let domains: Int
     let capture: CaptureStatus?
+    /// Seconds left of the provider's "strict mode" as the service sees it (1.5+), 0 when all is calm.
+    let strict_left: Int?
+    let held: Int?
 }
 
 /// Transparent capture of programs that ignore the system proxy (hostlist groups with app=).
@@ -102,6 +105,7 @@ struct SiteGroup: Identifiable {
     var line = 0            // header line index in the file
     var tunnel = false      // via= upstream proxy: nothing to pick
     var app: String? = nil  // program captured transparently
+    var service = false     // a helper group (hold / feed=): nothing to show, check or pick
     var domains = [Domain]()
 
     static let customID = "my"
@@ -251,6 +255,12 @@ final class Model: ObservableObject {
     /// Everything failing at once is not a settings problem.
     enum Outage { case none, offline, providerBlock }
     @Published var outage: Outage = .none
+    private var helperGroups = Set<String>()
+    private var helperLooked = Date.distantPast
+    /// The service sees the provider's five-minute "strict mode" and has switched to its fallback.
+    var strict: Bool { stage == .on && (status?.strict_left ?? 0) > 0 }
+    /// Nothing unusual on the provider's side: failures, if any, are worth acting on.
+    var calm: Bool { outage == .none && !strict }
     @Published var picking = false
     private var pickTask: Task<Void, Never>?
     private var autoChecks = 0
@@ -299,7 +309,7 @@ final class Model: ObservableObject {
     }
     var iconName: String {
         switch stage {
-        case .on: return failingGroups.isEmpty && outage == .none ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
+        case .on: return failingGroups.isEmpty && calm ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
         case .off: return "shield.slash"
         case .notResponding: return "exclamationmark.shield"
         case .notInstalled, .loading: return "shield"
@@ -322,6 +332,7 @@ final class Model: ObservableObject {
             Task { @MainActor in
                 self.status = s
                 self.statusLoaded = true
+                self.ensureHelperGroups()
             }
         }.resume()
     }
@@ -460,15 +471,51 @@ final class Model: ObservableObject {
                     if p.hasPrefix("test=") { g.tests = p.dropFirst(5).split(separator: ",").map(String.init) }
                     else if p.hasPrefix("via=") { g.tunnel = true }
                     else if p.hasPrefix("app=") { g.app = String(p.dropFirst(4)) }
+                    else if p.hasPrefix("feed=") { g.service = true }
                     else if !p.contains("=") && p != "capture" { g.strategy = p }
                 }
+                if g.strategy == "hold" { g.service = true }
                 out.append(g)
             } else if !out.isEmpty {
                 let name = first.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "*."))
                 out[out.count - 1].domains.append(.init(name: name, line: i))
             }
         }
-        groups = out
+        groups = out.filter { !$0.service }
+        helperGroups = Set(out.filter { $0.service }.map { $0.id })
+    }
+
+    // ---- programs that need a helper group ----
+    static let tgwsGroup = "tgwsproxy"
+
+    /// TG WS Proxy (a Telegram proxy) is on this Mac.
+    private var hasTgWsProxy: Bool {
+        let fm = FileManager.default, home = NSHomeDirectory()
+        return fm.fileExists(atPath: "/Applications/TG WS Proxy.app")
+            || fm.fileExists(atPath: home + "/Applications/TG WS Proxy.app")
+            || fm.fileExists(atPath: home + "/Library/Application Support/TgWsProxy")
+            || NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.tgwsproxy.app" }
+    }
+
+    /// On every start TG WS Proxy makes one request that makes the provider choke the whole bypass for
+    /// five minutes. With this group the service keeps that request on the Mac. Added once, by itself.
+    func ensureHelperGroups() {
+        guard !isPreview, let s = status, s.version.compare("1.5.0", options: .numeric) != .orderedAscending,
+              !helperGroups.contains(Model.tgwsGroup), Date().timeIntervalSince(helperLooked) > 60 else { return }
+        helperLooked = Date()
+        guard hasTgWsProxy, var lines = readLines(), !lines.isEmpty,
+              !lines.contains(where: { $0.hasPrefix("[\(Model.tgwsGroup)]") }) else { return }
+        while lines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { lines.removeLast() }
+        lines += ["",
+                  "# TG WS Proxy (прокси для Telegram) при каждом запуске один раз пробует запасной канал через Cloudflare.",
+                  "# Провайдер в ответ на такой запрос на 5 минут глушит весь обход. Пропуск не выпускает этот запрос",
+                  "# наружу, а TG WS Proxy через 3 секунды сам переходит на обычный канал, как и раньше.",
+                  "# Адреса берутся из списка самого TG WS Proxy и обновляются сами.",
+                  "[\(Model.tgwsGroup)] hold capture feed=tgwsproxy",
+                  ""]
+        guard writeLines(lines) else { return }
+        loadGroups()
+        Task { _ = await api("/api/reload") }
     }
 
     private func readLines() -> [String]? {
@@ -611,6 +658,10 @@ final class Model: ObservableObject {
         loadGroups()
         let list = groups.filter { !$0.probes.isEmpty && !$0.tunnel && (only == nil || $0.id == only) }
         guard !list.isEmpty else { say("Список сайтов не найден. Установите службу.", error: true); return }
+        if strict {
+            say("Провайдер на несколько минут усилил фильтр, и подбор сейчас дал бы неверный результат. Подождите пять минут — настройки менять не нужно.", error: true)
+            return
+        }
         say(nil)
         picking = true
         pickTask = Task {
@@ -703,13 +754,14 @@ final class Model: ObservableObject {
     // ---- sample states for rendering the menu to a picture (--snapshot) ----
     init(preview: String) {
         isPreview = true
-        bundledVersion = "1.4.0"
+        bundledVersion = "1.5.0"
         statusLoaded = true
-        func st(enabled: Bool, running: [String] = ["Linken Sphere 2"]) -> EngineStatus {
-            EngineStatus(version: "1.4.0", uptime: 86_400, raw_socket: true, strategy: "", enabled: enabled, manages_proxy: true,
+        func st(enabled: Bool, running: [String] = ["Linken Sphere 2"], strict: Int = 0) -> EngineStatus {
+            EngineStatus(version: "1.5.0", uptime: 86_400, raw_socket: true, strategy: "", enabled: enabled, manages_proxy: true,
                          connections: 1284, active: 3, desync: 412, errors: 0, domains: 36,
                          capture: CaptureStatus(active: true, error: "", self_test: "ok", apps: ["Linken Sphere 2"],
-                                                running: running, addresses: 11, live: 2))
+                                                running: running, addresses: 11, live: 2),
+                         strict_left: strict, held: 1)
         }
         func g(_ id: String, _ domains: [String], app: String? = nil) -> SiteGroup {
             var x = SiteGroup(id: id)
@@ -745,6 +797,9 @@ final class Model: ObservableObject {
             installed = true; status = st(enabled: true); groups = all; lastCheck = now.addingTimeInterval(-20)
             for x in all { checks[x.id] = .done(x.probes.map { ProbeResult(url: $0, ok: false) }) }
             outage = .providerBlock
+        case "strict":
+            installed = true; status = st(enabled: true, strict: 215); groups = all; lastCheck = now.addingTimeInterval(-15)
+            for x in all { checks[x.id] = ok(x, fail: x.id == "blocked" ? ["discord.com", "x.com"] : []) }
         case "checking":
             installed = true; status = st(enabled: true); groups = all; checking = true
             for x in all { checks[x.id] = .running }

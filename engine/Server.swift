@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-let engineVersion = "1.4.0"
+let engineVersion = "1.5.0"
 
 struct Config {
     var listen = "127.0.0.1"
@@ -11,6 +11,9 @@ struct Config {
     var all = false
     var firstWait = 2.0
     var connectTimeout = 4.0
+    /// Strategy without fake packets, tried when the section's own strategy gets no answer ("none" = off).
+    var fallback = "seqovl1_splitkw_tlsreckw"
+    var helloWait = 2.5                  // how long the server may stay silent before the hello is re-sent
     var stateFile: String? = nil
     var manageSystemProxy = false
     var capturePort: UInt16 = 0          // transparent port for pf-redirected connections (0 = off, needs root)
@@ -126,16 +129,33 @@ final class Server {
     let stats = Stats()
     let sys: SystemProxy?
     private(set) var capture: Capture?
+    private var feeds: Feeds?
     private var dead = [String: Date]()
     private let deadLock = NSLock()
+    /// The strategy to fall back on when the main one is met with silence (nil = off).
+    let fallback: Strategy?
+    // The provider's "strict mode": for five minutes every connection that carries a fake packet is
+    // killed and its address blocked. Seen as hellos going unanswered on several sites at once.
+    private let modeLock = NSLock()
+    private var silences = [(at: Date, host: String)]()   // main strategy got no answer
+    private var answers = [Date]()                        // main strategy was answered
+    private var strictUntil = Date.distantPast
+    private var fallbackBad = [String: Date]()            // hosts the fallback does not open
+    private var latchHosts = Set<String>()                // the sites whose silence switched strict mode on
+    private var nextCanary = Date.distantPast             // when to try the main strategy again on one of them
+    private(set) var held = 0, retried = 0
 
     init(_ cfg: Config) throws {
         self.cfg = cfg
         defaultStrategy = try Strategy(cfg.strategy)
+        let fb = try Strategy(cfg.fallback)
+        fallback = fb.none ? nil : fb
         hostlist = Hostlist(path: cfg.hostlist)
+        let dir = cfg.stateFile.map { ($0 as NSString).deletingLastPathComponent }
+        feeds = Feeds(hostlist: hostlist, statePath: dir.map { $0 + "/feeds.json" })
+        hostlist.reload(force: true)                      // again, now that feed sections can be filled in
         sys = cfg.manageSystemProxy ? SystemProxy(port: cfg.port, statePath: cfg.stateFile) : nil
         if cfg.capturePort != 0 && geteuid() == 0 {
-            let dir = cfg.stateFile.map { ($0 as NSString).deletingLastPathComponent }
             capture = Capture(server: self, port: cfg.capturePort, statePath: dir.map { $0 + "/capture.json" })
             capture?.enabled = sys?.enabled ?? true
         }
@@ -146,6 +166,98 @@ final class Server {
             let v = self.hostlist.version
             DispatchQueue.global().async { sys.apply(version: v) }
         }
+    }
+
+    // ---- strict mode ----
+    var strictLeft: Int {
+        modeLock.lock(); defer { modeLock.unlock() }
+        return max(0, Int(strictUntil.timeIntervalSinceNow.rounded(.up)))
+    }
+
+    /// Which strategy goes first for `host`, and which is kept for the second try.
+    private func order(_ main: Strategy, host: String) -> (first: Strategy, second: Strategy?) {
+        guard let fb = fallback, fb.spec != main.spec, !main.none else { return (main, nil) }
+        modeLock.lock()
+        let now = Date()
+        let strict = now < strictUntil, bad = (fallbackBad[host] ?? .distantPast) > now
+        let canary = strict && !bad && now >= nextCanary && latchHosts.contains(host)
+        modeLock.unlock()
+        if !strict || bad { return (main, fb) }
+        // Once a minute one connection to a site that was hit tries the main strategy first: an answer means
+        // the strict mode is over (or never was — a network hiccup looks the same). Only for sites with a
+        // spare address, because in strict mode a failed try gets the address blocked for a couple of minutes.
+        if canary, resolver.resolve(host, allowSystem: false).count >= 2 {
+            modeLock.lock(); nextCanary = Date().addingTimeInterval(60); modeLock.unlock()
+            return (main, fb)
+        }
+        return (fb, main)
+    }
+
+    /// The main strategy was answered or met with silence on `host`.
+    private func noteMain(silent: Bool, host: String) {
+        modeLock.lock(); defer { modeLock.unlock() }
+        let now = Date()
+        silences.removeAll { now.timeIntervalSince($0.at) > 20 }
+        answers.removeAll { now.timeIntervalSince($0) > 20 }
+        if !silent {
+            answers.append(now)
+            if now < strictUntil, latchHosts.contains(host) {
+                strictUntil = now
+                silences.removeAll()
+                Log.i("\(host) answers the main strategy again: strict mode is over, back to the usual order")
+            }
+            return
+        }
+        silences.append((now, host))
+        let hosts = Set(silences.map { $0.host })
+        if now >= strictUntil, silences.count >= 3, hosts.count >= 2 || silences.count >= 5, silences.count > 2 * answers.count {
+            strictUntil = now.addingTimeInterval(300)
+            latchHosts = hosts
+            nextCanary = now.addingTimeInterval(60)
+            silences.removeAll()
+            Log.w("hellos sent with fake packets go unanswered on \(hosts.count) sites at once — the provider's strict mode. For up to 5 minutes \(fallback?.spec ?? "-") goes first")
+        }
+    }
+
+    /// In strict mode the fallback went first on `host`, got silence, and the main strategy then worked.
+    private func noteFallbackBad(_ host: String) {
+        modeLock.lock(); fallbackBad[host] = Date().addingTimeInterval(600); modeLock.unlock()
+    }
+
+    /// Send the client's hello upstream. If the server stays silent, connect again (`reconnect`) and send it
+    /// with the other strategy — the client never notices. Returns the mode tag of the attempt that stands.
+    private func sendHello(up: inout Int32, client c: Int32, data: [UInt8], main: Strategy, host: String, ip: inout String,
+                           port: UInt16, retry: Bool, rec: inout [String: Any], reconnect: () throws -> (Int32, String)) throws -> String {
+        let isTLS = targetInfo(data)?.kind == "tls"
+        let (first, second) = retry && isTLS ? order(main, host: host) : (main, nil)
+        var mode = try desyncSend(up: up, data: data, st: first, inj: inj, dst: ip, dport: port)
+        guard let second = second else { return mode }
+        let mainFirst = first.spec == main.spec
+        switch waitReply(up: up, client: c, timeout: cfg.helloWait) {
+        case .answered:
+            if mainFirst { noteMain(silent: false, host: host) }
+            return mode
+        case .clientData, .clientGone:
+            return mode
+        case .silent:
+            break
+        }
+        if mainFirst { noteMain(silent: true, host: host) }
+        setDead("\(ip):\(port)", true)                    // in strict mode the address is blocked for a while now
+        let (fd, ip2): (Int32, String)
+        do { (fd, ip2) = try reconnect() } catch {
+            Log.d("\(host): no answer with \(first.spec), and the second try could not connect: \(error)")
+            return mode
+        }
+        close(up)
+        up = fd
+        ip = ip2
+        rec["ip"] = ip2
+        rec["retry"] = second.spec
+        modeLock.lock(); retried += 1; modeLock.unlock()
+        mode = try desyncSend(up: up, data: data, st: second, inj: inj, dst: ip2, dport: port)
+        if !mainFirst, waitReply(up: up, client: c, timeout: cfg.helloWait) == .answered { noteFallbackBad(host) }
+        return mode
     }
 
     // ---- upstream connect with pinned IPs and a dead-IP cache ----
@@ -322,7 +434,10 @@ final class Server {
             "manages_proxy": sys != nil,
             "connections": stats.conns, "active": stats.active,
             "desync": stats.desync, "errors": stats.errors,
-            "domains": hostlist.domains.count,
+            "domains": hostlist.proxyDomains.count,
+            "fallback": fallback?.spec ?? "",
+            "strict_left": strictLeft,
+            "held": held, "retried": retried,
             "hostlist": cfg.hostlist ?? "",
             "pid": Int(getpid()),
             "capture": capture?.status() ?? ["active": false, "error": "", "self_test": "off", "apps": [String](), "running": [String](), "addresses": 0],
@@ -367,7 +482,7 @@ final class Server {
     func pac() -> String {
         hostlist.reload()
         let proxy = "PROXY \(cfg.listen):\(cfg.port); DIRECT"
-        let cond = cfg.all ? "true" : hostlist.domains
+        let cond = cfg.all ? "true" : hostlist.proxyDomains
             .map { "dnsDomainIs(h, \".\($0)\") || h == \"\($0)\"" }.joined(separator: " ||\n    ")
         return """
         function FindProxyForURL(url, host) {
@@ -396,7 +511,8 @@ final class Server {
                 if (rec["user"] as? Bool) != true { stats.add(rec) }       // not the picker's forced probes
                 let strat = rec["strategy"] as? String ?? "none"
                 let err = rec["error"] as? String
-                let line = "\(host):\(rec["port"] ?? "") ip=\(rec["ip"] ?? "-") connect=\(rec["cms"] ?? "-")ms strat=\(strat) mode=\(rec["mode"] ?? "-") up=\(rec["up"] ?? "-") down=\(rec["down"] ?? "-") \(rec["ms"]!)ms" + (err.map { " ERR \($0)" } ?? "")
+                let again = (rec["retry"] as? String).map { " retry=\($0)" } ?? ""
+                let line = "\(host):\(rec["port"] ?? "") ip=\(rec["ip"] ?? "-") connect=\(rec["cms"] ?? "-")ms strat=\(strat)\(again) mode=\(rec["mode"] ?? "-") up=\(rec["up"] ?? "-") down=\(rec["down"] ?? "-") \(rec["ms"]!)ms" + (err.map { " ERR \($0)" } ?? "")
                 if strat != "none" || err != nil { Log.i(line) } else { Log.d(line) }
             } else if let e = rec["error"] {
                 Log.d("client: \(e)")
@@ -423,6 +539,13 @@ final class Server {
             }
             rec["strategy"] = strat.spec
             if host == "ipv6" { reply(false, -1); rec["error"] = "ipv6 unsupported"; return }
+            if strat.hold && port != 80 {
+                // a host whose hello must not be seen on the wire: refuse here, nothing leaves the Mac
+                modeLock.lock(); held += 1; modeLock.unlock()
+                rec["error"] = "held"
+                reply(false, -1)
+                return
+            }
             if let via = entry?.via, (user ?? "").isEmpty {
                 // tunnel: blocked by IP, no desync can help — hand the whole connection to the upstream proxy
                 rec["strategy"] = "via"
@@ -463,8 +586,15 @@ final class Server {
             }
             reply(true, up)
             let data = early.isEmpty ? readFirst(c) : early
+            let forced = !(user ?? "").isEmpty
             if !data.isEmpty {
-                let mode = try desyncSend(up: up, data: data, st: strat, inj: inj, dst: rec["ip"] as! String, dport: port)
+                var ip = rec["ip"] as! String
+                let pins = entry?.pins ?? [], listed = entry != nil
+                // strategies forced by «Подобрать» are measured as they are, without a second try
+                let mode = try sendHello(up: &up, client: c, data: data, main: strat, host: host, ip: &ip, port: port,
+                                         retry: !forced && listed, rec: &rec) {
+                    try self.connectUpstream(host, port, pins: pins, listed: listed)
+                }
                 rec["mode"] = mode
                 if mode == "desync" { stats.addDesync() }
             }
@@ -474,7 +604,6 @@ final class Server {
             if !err.isEmpty { rec["error"] = err }
             // sent a hello, got nothing back for seconds: this IP is filtered — avoid it for a while
             // (not for strategies forced by «Подобрать»: a failing candidate says nothing about the IP)
-            let forced = !(user ?? "").isEmpty
             if d == 0 && !data.isEmpty && !strat.none && !forced && Date().timeIntervalSince(t0) > 3, let ip = rec["ip"] as? String {
                 setDead("\(ip):\(port)", true)
                 Log.i("no reply from \(ip) for \(host), avoiding it for 10 min")
@@ -513,7 +642,7 @@ final class Server {
             stats.end()
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             let msg = "captured \(line) \(ms)ms" + (err.map { " ERR \($0)" } ?? "")
-            if !strat.none || err != nil { Log.i(msg) } else { Log.d(msg) }
+            if !strat.none || strat.hold || err != nil { Log.i(msg) } else { Log.d(msg) }
             rec["ms"] = ms
             rec["strategy"] = strat.spec
             if let e = err { rec["error"] = e }
@@ -544,6 +673,17 @@ final class Server {
         if let o = owner { rec["app"] = o.0.app ?? o.1; rec["section"] = o.0.name }
         line = "\(who)\(host ?? "-") \(orig.ip):\(orig.port) strat=\(via != nil ? "via" : strat.spec)\(auto == "desync" ? " (auto)" : "")"
         if let o = owner { cap.learn(ip: orig.ip, section: o.0.name, host: host, why: "from \(o.1)") }
+        if strat.hold {
+            if info?.kind == "tls" {
+                // this hello must not be seen on the wire: swallow it and let the program run into its own
+                // timeout, exactly as if the host were silent
+                modeLock.lock(); held += 1; modeLock.unlock()
+                line += " mode=held"
+                waitClose(c, max: 30)
+                return
+            }
+            strat = (try? Strategy("none"))!                      // plain HTTP to the same host is harmless
+        }
         do {
             if let via = via {
                 up = try via.open(to: host ?? orig.ip, orig.port, resolver: resolver, timeout: cfg.connectTimeout + 4)
@@ -552,8 +692,14 @@ final class Server {
             } else {
                 up = try tcpConnect(orig.ip, orig.port, timeout: cfg.connectTimeout + 2)
                 if !data.isEmpty {
-                    let mode = try desyncSend(up: up, data: data, st: strat, inj: inj, dst: orig.ip, dport: orig.port)
-                    line += " mode=\(mode)"
+                    var ip = orig.ip
+                    let mode = try sendHello(up: &up, client: c, data: data, main: strat, host: host ?? orig.ip, ip: &ip,
+                                             port: orig.port, retry: entry != nil || auto == "desync", rec: &rec) {
+                        // the program asked for this very address, but for a listed site any of its addresses will do
+                        if let h = host, let e = entry { return try self.connectUpstream(h, orig.port, pins: e.pins, listed: true) }
+                        return (try tcpConnect(orig.ip, orig.port, timeout: self.cfg.connectTimeout + 2), orig.ip)
+                    }
+                    line += " mode=\(mode)" + ((rec["retry"] as? String).map { " retry=\($0)" } ?? "")
                     if mode == "desync" { stats.addDesync() }
                 }
             }
@@ -616,6 +762,7 @@ final class Server {
                 capture = nil
             }
         }
+        feeds?.start()
         if let sys = sys {
             let v = hostlist.version
             DispatchQueue.global().async { sys.apply(version: v) }

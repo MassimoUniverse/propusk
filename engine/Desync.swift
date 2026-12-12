@@ -209,10 +209,14 @@ func markerPositions(_ m: String, _ h: HostInfo?) -> [Int] {
 ///                  filled with the pattern, and ends with the first real piece (default split: byte 1)
 ///   blob<name>   — which fake / pattern to use: 4pda, google, sferum, onetrust, 5ka, stun, zero
 ///   sni:<host>   — fake ClientHello generated for this server name
+///   hold         — never let a TLS connection to this host out: the ClientHello is swallowed and the
+///                  client is left to time out (for hosts whose mere ClientHello makes the provider
+///                  clamp down on the whole line); anything that is not TLS passes untouched
 /// markers: N, sni, sniN, mid, sld, kw, labels, end, rec (record boundary)
 final class Strategy: CustomStringConvertible {
     let spec: String
     var none = false, fake = false, fakerand = false
+    var hold = false
     var ttl: UInt8? = nil
     var badsum = false, badseq = false, md5 = false
     var rep = 1
@@ -231,6 +235,7 @@ final class Strategy: CustomStringConvertible {
         for t in toks {
             switch t {
             case "none": none = true
+            case "hold": hold = true; none = true
             case "fake": fake = true
             case "fakerand": fake = true; fakerand = true
             case "badsum": badsum = true
