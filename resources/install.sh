@@ -46,13 +46,18 @@ else
   [ -f "$APP/hostlist.txt" ] && mv -f "$APP/hostlist.txt" "$APP/hostlist.old.txt"
   cp -f "$RES/hostlist.txt" "$APP/hostlist.txt"
 fi
-# new in 1.3: Linken Sphere is captured by program name. Add the group to an existing list once,
-# and only on a Mac that has the program.
-if [ -d "/Applications/Linken Sphere 2.app" ] && ! grep -q '^\[linken\]' "$APP/hostlist.txt"; then
-  awk '/^# Linken Sphere:/{f=1} f' "$RES/hostlist.txt" > "$APP/.linken.tmp"
-  if [ -s "$APP/.linken.tmp" ]; then printf '\n' >> "$APP/hostlist.txt"; cat "$APP/.linken.tmp" >> "$APP/hostlist.txt"; fi
-  rm -f "$APP/.linken.tmp"
-fi
+# Programs that ignore the system proxy are captured by name and have a group of their own in the default
+# list. Add it to an existing list once, and only on a Mac that has the program. The text is taken from the
+# default list: from the program's comment line to the next empty line.
+add_program_group() {   # <section> <application> <first words of its comment>
+  [ -d "$2" ] || return 0
+  grep -q "^\[$1\]" "$APP/hostlist.txt" && return 0
+  awk -v m="$3" 'index($0, m) == 1 {f=1} f && /^[[:space:]]*$/ {exit} f' "$RES/hostlist.txt" > "$APP/.group.tmp"
+  if [ -s "$APP/.group.tmp" ]; then printf '\n' >> "$APP/hostlist.txt"; cat "$APP/.group.tmp" >> "$APP/hostlist.txt"; fi
+  rm -f "$APP/.group.tmp"
+}
+add_program_group linken  "/Applications/Linken Sphere 2.app" "# Linken Sphere:"
+add_program_group dolphin "/Applications/Dolphin Anty.app"    "# Dolphin Anty:"
 # new in 1.5: on every start TG WS Proxy (a Telegram proxy) makes one request that makes the provider choke
 # the whole bypass for five minutes. A helper group keeps that request on the Mac. Added once, and only
 # where that program is present (the menu app adds it too if the program is installed later).

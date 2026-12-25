@@ -154,12 +154,14 @@ final class Feeds {
         Thread.detachNewThread { [unowned self] in
             var failures = 0
             while true {
-                let wanted = Set(self.hostlist.feedNames)
                 var ok = true
-                let now = Date().timeIntervalSince1970
-                for f in wanted {
-                    self.lock.lock(); let last = self.fetched[f] ?? 0; self.lock.unlock()
-                    if now - last > 12 * 3600 { ok = self.refresh(f) && ok }
+                autoreleasepool {
+                    let wanted = Set(self.hostlist.feedNames)
+                    let now = Date().timeIntervalSince1970
+                    for f in wanted {
+                        self.lock.lock(); let last = self.fetched[f] ?? 0; self.lock.unlock()
+                        if now - last > 12 * 3600 { ok = self.refresh(f) && ok }
+                    }
                 }
                 failures = ok ? 0 : failures + 1
                 Thread.sleep(forTimeInterval: ok ? 1800 : min(1800, 30 * Double(1 << min(failures, 6))))

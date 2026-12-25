@@ -57,3 +57,16 @@ whatsapp.net
 [linken] fake_badseq_md5_blob4pda app="Linken Sphere 2" test=https://ls.app/
 ls.app
 linkensphere.com
+
+# Dolphin Anty: его серверы стоят на Cloudflare, а провайдер обрывает такие соединения после ~16 КБ —
+# короткие ответы проходят, а списки профилей и обновления зависают. Программа ходит мимо системного
+# прокси, поэтому перехватывается по имени. Перехват включается, когда программа хоть раз была запущена.
+[dolphin] fake_badseq_md5_blob4pda app="Dolphin Anty" test=https://flag.dolphin-anty-cdn.com/,https://anty-api.com/
+anty-api.com
+dolphin-anty-api.com
+darkwing.dolphin-anty-api.com none
+dolphin-anty-api-cf.com
+dolphin-anty-cdn.com
+sockets.anty-prod.com
+cdn.anty-stage.com
+geo.anty-proxy-checker.com

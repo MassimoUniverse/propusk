@@ -87,21 +87,7 @@ final class PF {
 
     @discardableResult
     func pfctl(_ args: [String], input: String? = nil) -> (code: Int32, out: String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/sbin/pfctl")
-        p.arguments = args
-        let out = Pipe(), inp = Pipe()
-        p.standardOutput = out
-        p.standardError = out
-        if input != nil { p.standardInput = inp }
-        do { try p.run() } catch { return (-1, "\(error)") }
-        if let s = input {
-            inp.fileHandleForWriting.write(s.data(using: .utf8)!)
-            inp.fileHandleForWriting.closeFile()
-        }
-        let d = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (p.terminationStatus, String(decoding: d, as: UTF8.self))
+        runTool("/sbin/pfctl", args, input: input)
     }
 
     struct Stray: Hashable { let ip: String; let rport: UInt16; let lport: UInt16 }
@@ -167,7 +153,7 @@ final class PF {
                 if port != 0 && ip != "0.0.0.0" { return (ip, port, "natlook") }
             }
         }
-        // Fallback: read it from the state table, "... 127.0.0.1:1081 (1.2.3.4:443) <- 192.168.0.14:50000 ..."
+        // Fallback: read it from the state table, "... 127.0.0.1:1081 (1.2.3.4:443) <- 10.0.0.5:50000 ..."
         let states = pfctl(["-s", "state"]).out
         let me = "\(peerIP):\(peerPort)"
         for line in states.components(separatedBy: "\n") where line.contains(me) && line.contains("127.0.0.1:\(port)") {
@@ -310,7 +296,12 @@ final class Capture {
             }
             Log.i("capture: on, \(n) known addresses, apps: \(sections.compactMap { $0.app }.joined(separator: ", "))")
             DispatchQueue.global().async {
-                self.runSelfTest()
+                // Right after boot the network may not be up yet: the test connection cannot even leave, and
+                // that is not a broken capture. Try a few times before saying so.
+                for (n, pause) in [0.0, 5, 15, 30].enumerated() {
+                    Thread.sleep(forTimeInterval: pause)
+                    if self.runSelfTest(final: n == 3) { break }
+                }
                 // a table that misses addresses lets the very connection through that it exists to catch
                 var wait = 15.0
                 while !self.resolveDomains() && wait < 600 {
@@ -486,29 +477,32 @@ final class Capture {
 
     // ---- self-test ----
     /// A connection made as another user to a test address must arrive at the transparent port.
-    private func runSelfTest() {
-        lock.lock(); selfTestHit = false; testing = true; lock.unlock()
+    /// Says whether it did; only a `final` failure is reported as one (the menu warns about "FAILED").
+    @discardableResult
+    private func runSelfTest(final: Bool = true) -> Bool {
+        lock.lock()
+        if !active || testing { lock.unlock(); return false }
+        selfTestHit = false; testing = true
+        lock.unlock()
         applyRules()
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        p.arguments = ["-n", "-u", "nobody", "/usr/bin/nc", "-z", "-G", "2", "-w", "2", PF.testIP, "443"]
-        p.standardOutput = Pipe(); p.standardError = Pipe()
-        try? p.run()
-        p.waitUntilExit()
+        runTool("/usr/bin/sudo", ["-n", "-u", "nobody", "/usr/bin/nc", "-z", "-G", "2", "-w", "2", PF.testIP, "443"])
         Thread.sleep(forTimeInterval: 0.3)
         lock.lock()
         testing = false
         let ok = selfTestHit
-        if !ok { selfTest = "FAILED" }
+        if !ok && final { selfTest = "FAILED" }
         lock.unlock()
         applyRules()
         if ok {
             Log.i("capture: self-test passed (\(selfTest))")
+        } else if !final {
+            Log.i("capture: self-test did not pass yet, trying again")
         } else {
             let rules = pf.pfctl(["-s", "rules"]).out.contains("com.apple/*")
             let info = pf.pfctl(["-s", "info"]).out.components(separatedBy: "\n").first ?? ""
             Log.w("capture: self-test FAILED — redirected connections do not reach the engine. pf: \(info); stock com.apple anchors present: \(rules)")
         }
+        return ok
     }
 
     func noteSelfTest(method: String) {
@@ -519,12 +513,16 @@ final class Capture {
     func start() {
         Thread.detachNewThread { [unowned self] in
             while true {
-                self.poll()
-                self.tick += 1
-                let tick = self.tick
-                if tick % 10 == 0 { self.server.hostlist.reload() }      // every 5 s: list edits apply to captured traffic too
-                if tick % 20 == 0 && self.dirty { self.save() }          // every 10 s
-                if tick % 600 == 0 { self.resolveDomains(feedsToo: tick % 3600 == 0) }   // every 5 min; feeds every 30
+                autoreleasepool {                                            // this thread never ends: drain per round
+                    self.poll()
+                    self.tick += 1
+                    let tick = self.tick
+                    if tick % 10 == 0 { self.server.hostlist.reload() }      // every 5 s: list edits apply to captured traffic too
+                    if tick % 20 == 0 && self.dirty { self.save() }          // every 10 s
+                    if tick % 600 == 0 { self.resolveDomains(feedsToo: tick % 3600 == 0) }   // every 5 min; feeds every 30
+                    // a failed self-test is looked at again: the cause may have passed (no network at boot)
+                    if tick % 600 == 300, self.selfTest == "FAILED" { DispatchQueue.global().async { self.runSelfTest() } }
+                }
                 Thread.sleep(forTimeInterval: 0.5)
             }
         }

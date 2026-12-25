@@ -44,6 +44,46 @@ final class Log {
     static func w(_ m: String) { write(.warn, m) }
 }
 
+// MARK: - helper programs
+
+/// Run a program and collect what it prints. Everything Foundation creates for the call is released before
+/// this returns. Process and Pipe hand out autoreleased objects, and on the service's threads that never end
+/// (the capture poller, the PAC re-check) nothing else would ever release them: each call then left one or
+/// two descriptors open for good. After some 10 000 of them (a few days of uptime) new pipes get numbers
+/// beyond OPEN_MAX and posix_spawn refuses to start anything — "Bad file descriptor" — so pf rules could no
+/// longer be loaded, while ordinary connections went on working.
+@discardableResult
+func runTool(_ path: String, _ args: [String], input: String? = nil, mergeErrors: Bool = true) -> (code: Int32, out: String) {
+    autoreleasepool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let out = Pipe()
+        p.standardOutput = out
+        if mergeErrors { p.standardError = out } else { p.standardError = FileHandle.nullDevice }
+        let inp: Pipe? = input == nil ? nil : Pipe()
+        if let i = inp { p.standardInput = i } else { p.standardInput = FileHandle.nullDevice }
+        do { try p.run() } catch { return (-1, "\(error)") }
+        if let s = input, let i = inp {
+            i.fileHandleForWriting.write(s.data(using: .utf8)!)
+            i.fileHandleForWriting.closeFile()
+        }
+        let d = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(decoding: d, as: UTF8.self))
+    }
+}
+
+/// How many descriptors (sockets, pipes, files) this process holds open right now.
+func openDescriptors() -> Int {
+    let pid = getpid()
+    let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+    guard size > 0 else { return -1 }
+    var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / MemoryLayout<proc_fdinfo>.size + 16)
+    let got = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(fds.count * MemoryLayout<proc_fdinfo>.size))
+    return got > 0 ? Int(got) / MemoryLayout<proc_fdinfo>.size : -1
+}
+
 // MARK: - errors
 
 struct NetError: Error, CustomStringConvertible {

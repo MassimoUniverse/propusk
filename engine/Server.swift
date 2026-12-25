@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-let engineVersion = "1.5.0"
+let engineVersion = "1.6.0"
 
 struct Config {
     var listen = "127.0.0.1"
@@ -56,16 +56,8 @@ final class SystemProxy {
     }
 
     private func run(_ args: [String]) -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-        p.arguments = args
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = Pipe()
-        do { try p.run() } catch { return "" }
-        let d = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(decoding: d, as: UTF8.self)
+        let r = runTool("/usr/sbin/networksetup", args, mergeErrors: false)
+        return r.code == -1 ? "" : r.out
     }
 
     /// Network services bound to a real interface (Wi-Fi, Ethernet, iPhone USB); skips VPN profiles.
@@ -440,6 +432,7 @@ final class Server {
             "held": held, "retried": retried,
             "hostlist": cfg.hostlist ?? "",
             "pid": Int(getpid()),
+            "fds": openDescriptors(),
             "capture": capture?.status() ?? ["active": false, "error": "", "self_test": "off", "apps": [String](), "running": [String](), "addresses": 0],
         ]
     }
@@ -736,10 +729,22 @@ final class Server {
             let c = accept(ls, nil, nil)
             if c < 0 { if errno == EINTR || errno == ECONNABORTED { continue }; Thread.sleep(forTimeInterval: 0.05); continue }
             setOpt(c, SOL_SOCKET, SO_NOSIGPIPE, 1)
-            let t = Thread { handler(c) }
-            t.stackSize = 512 * 1024
-            t.start()
+            autoreleasepool {                                     // the accepting thread never ends
+                let t = Thread { handler(c) }
+                t.stackSize = 512 * 1024
+                t.start()
+            }
         }
+    }
+
+    /// Safety net against a descriptor leak of any kind: long before the count can break anything, leave
+    /// cleanly and let launchd start a fresh copy (a pause of about ten seconds, once).
+    private func checkDescriptors() {
+        let n = openDescriptors()
+        guard n > 3000 else { return }
+        Log.w("\(n) descriptors are open, which should never happen — restarting the service to start clean")
+        shutdown()
+        exit(1)
     }
 
     /// Undo everything done to the system (pf rules). Called on SIGTERM / SIGINT.
@@ -749,7 +754,7 @@ final class Server {
 
     func serve() throws {
         let ls = try listenSocket(cfg.listen, cfg.port)
-        Log.i("propusk-engine \(engineVersion) on \(cfg.listen):\(cfg.port), raw socket: \(inj.ok ? "ok" : "UNAVAILABLE (\(inj.error ?? "")) - run as root"), default strategy: \(defaultStrategy), \(cfg.all ? "all hosts" : "\(hostlist.domains.count) domains")")
+        Log.i("propusk-engine \(engineVersion) on \(cfg.listen):\(cfg.port), \(openDescriptors()) descriptors, raw socket: \(inj.ok ? "ok" : "UNAVAILABLE (\(inj.error ?? "")) - run as root"), default strategy: \(defaultStrategy), \(cfg.all ? "all hosts" : "\(hostlist.domains.count) domains")")
         if let cap = capture {
             do {
                 let tls = try listenSocket("127.0.0.1", cfg.capturePort)
@@ -770,8 +775,11 @@ final class Server {
             Thread.detachNewThread {
                 while true {
                     Thread.sleep(forTimeInterval: 120)
-                    self.hostlist.reload()
-                    sys.apply(version: self.hostlist.version)
+                    autoreleasepool {
+                        self.hostlist.reload()
+                        sys.apply(version: self.hostlist.version)
+                    }
+                    self.checkDescriptors()
                 }
             }
         }

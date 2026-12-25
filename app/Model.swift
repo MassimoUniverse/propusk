@@ -10,7 +10,7 @@ let proxyBase = "http://127.0.0.1:1080"
 
 /// Version of the menu app. The service has its own version (engineVersion) and is reinstalled only
 /// when that one changes.
-let appVersion = "1.5.0"
+let appVersion = "1.6.0"
 
 /// Ways of getting through tried by «Подобрать настройки», most dependable first. The list is kept short on
 /// purpose: every attempt that the provider's filter sees through can make it block the address for a while.
@@ -117,6 +117,7 @@ struct SiteGroup: Identifiable {
         case "blocked": return "Discord, X, rutracker"
         case "meta": return "Instagram, Facebook, WhatsApp"
         case "linken": return "Linken Sphere"
+        case "dolphin": return "Dolphin Anty"
         case SiteGroup.customID: return "Мои сайты"
         default: return id
         }
@@ -497,22 +498,53 @@ final class Model: ObservableObject {
             || NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.tgwsproxy.app" }
     }
 
-    /// On every start TG WS Proxy makes one request that makes the provider choke the whole bypass for
-    /// five minutes. With this group the service keeps that request on the Mac. Added once, by itself.
+    /// Programs with a ready-made group in the bundled default list: section, where the program lives,
+    /// and the first words of the group's comment there.
+    static let programGroups: [(id: String, app: String, marker: String)] = [
+        ("linken", "/Applications/Linken Sphere 2.app", "# Linken Sphere:"),
+        ("dolphin", "/Applications/Dolphin Anty.app", "# Dolphin Anty:"),
+    ]
+
+    /// The lines of a program's group in the bundled default list: from its comment to the next empty line.
+    private func bundledGroup(_ marker: String) -> [String] {
+        guard let res = Bundle.main.resourcePath,
+              let text = try? String(contentsOfFile: res + "/hostlist.txt", encoding: .utf8) else { return [] }
+        let lines = text.components(separatedBy: "\n")
+        guard let from = lines.firstIndex(where: { $0.hasPrefix(marker) }) else { return [] }
+        let rest = lines[from...]
+        let to = rest.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? rest.endIndex
+        return Array(lines[from..<to])
+    }
+
+    /// Groups that a program on this Mac needs are added to the list by themselves, once: for programs
+    /// captured by name (installed after Propusk), and for TG WS Proxy, whose start-up request makes the
+    /// provider choke the whole bypass for five minutes unless the service keeps it on the Mac.
     func ensureHelperGroups() {
         guard !isPreview, let s = status, s.version.compare("1.5.0", options: .numeric) != .orderedAscending,
-              !helperGroups.contains(Model.tgwsGroup), Date().timeIntervalSince(helperLooked) > 60 else { return }
+              Date().timeIntervalSince(helperLooked) > 60 else { return }
         helperLooked = Date()
-        guard hasTgWsProxy, var lines = readLines(), !lines.isEmpty,
-              !lines.contains(where: { $0.hasPrefix("[\(Model.tgwsGroup)]") }) else { return }
-        while lines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { lines.removeLast() }
-        lines += ["",
-                  "# TG WS Proxy (прокси для Telegram) при каждом запуске один раз пробует запасной канал через Cloudflare.",
-                  "# Провайдер в ответ на такой запрос на 5 минут глушит весь обход. Пропуск не выпускает этот запрос",
-                  "# наружу, а TG WS Proxy через 3 секунды сам переходит на обычный канал, как и раньше.",
-                  "# Адреса берутся из списка самого TG WS Proxy и обновляются сами.",
-                  "[\(Model.tgwsGroup)] hold capture feed=tgwsproxy",
-                  ""]
+        guard var lines = readLines(), !lines.isEmpty else { return }
+        func has(_ id: String) -> Bool { lines.contains { $0.hasPrefix("[\(id)]") } }
+        var add = [[String]]()
+        for p in Model.programGroups where !has(p.id) && FileManager.default.fileExists(atPath: p.app) {
+            let block = bundledGroup(p.marker)
+            if block.contains(where: { $0.hasPrefix("[\(p.id)]") }) { add.append(block) }
+        }
+        if !has(Model.tgwsGroup) && hasTgWsProxy {
+            add.append(["# TG WS Proxy (прокси для Telegram) при каждом запуске один раз пробует запасной канал через Cloudflare.",
+                        "# Провайдер в ответ на такой запрос на 5 минут глушит весь обход. Пропуск не выпускает этот запрос",
+                        "# наружу, а TG WS Proxy через 3 секунды сам переходит на обычный канал, как и раньше.",
+                        "# Адреса берутся из списка самого TG WS Proxy и обновляются сами.",
+                        "[\(Model.tgwsGroup)] hold capture feed=tgwsproxy"])
+        }
+        guard !add.isEmpty else { return }
+        // above «Мои сайты», so that sites added from the menu stay the last thing in the file
+        var at = lines.firstIndex(where: { $0.hasPrefix("[\(SiteGroup.customID)]") }) ?? lines.count
+        while at > 0, lines[at - 1].hasPrefix("#") { at -= 1 }
+        var insert = [String]()
+        for block in add { insert += block + [""] }
+        if at > 0, !lines[at - 1].trimmingCharacters(in: .whitespaces).isEmpty { insert = [""] + insert }
+        lines.insert(contentsOf: insert, at: at)
         guard writeLines(lines) else { return }
         loadGroups()
         Task { _ = await api("/api/reload") }
@@ -754,10 +786,10 @@ final class Model: ObservableObject {
     // ---- sample states for rendering the menu to a picture (--snapshot) ----
     init(preview: String) {
         isPreview = true
-        bundledVersion = "1.5.0"
+        bundledVersion = "1.6.0"
         statusLoaded = true
         func st(enabled: Bool, running: [String] = ["Linken Sphere 2"], strict: Int = 0) -> EngineStatus {
-            EngineStatus(version: "1.5.0", uptime: 86_400, raw_socket: true, strategy: "", enabled: enabled, manages_proxy: true,
+            EngineStatus(version: "1.6.0", uptime: 86_400, raw_socket: true, strategy: "", enabled: enabled, manages_proxy: true,
                          connections: 1284, active: 3, desync: 412, errors: 0, domains: 36,
                          capture: CaptureStatus(active: true, error: "", self_test: "ok", apps: ["Linken Sphere 2"],
                                                 running: running, addresses: 11, live: 2),
