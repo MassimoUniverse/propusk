@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-let engineVersion = "1.6.0"
+let engineVersion = "1.6.2"
 
 struct Config {
     var listen = "127.0.0.1"
@@ -129,7 +129,7 @@ final class Server {
     // The provider's "strict mode": for five minutes every connection that carries a fake packet is
     // killed and its address blocked. Seen as hellos going unanswered on several sites at once.
     private let modeLock = NSLock()
-    private var silences = [(at: Date, host: String)]()   // main strategy got no answer
+    private var silences = [(at: Date, host: String)]()   // no answer to the main strategy, an answer to the fallback
     private var answers = [Date]()                        // main strategy was answered
     private var strictUntil = Date.distantPast
     private var fallbackBad = [String: Date]()            // hosts the fallback does not open
@@ -185,7 +185,8 @@ final class Server {
         return (fb, main)
     }
 
-    /// The main strategy was answered or met with silence on `host`.
+    /// The main strategy was answered on `host`, or met with silence where the fallback then got an answer.
+    /// Silence alone says nothing: a server that is down is silent too, and a program may keep knocking on it.
     private func noteMain(silent: Bool, host: String) {
         modeLock.lock(); defer { modeLock.unlock() }
         let now = Date()
@@ -202,10 +203,10 @@ final class Server {
         }
         silences.append((now, host))
         let hosts = Set(silences.map { $0.host })
-        if now >= strictUntil, silences.count >= 3, hosts.count >= 2 || silences.count >= 5, silences.count > 2 * answers.count {
+        if now >= strictUntil, silences.count >= 3, hosts.count >= 2, silences.count > 2 * answers.count {
             strictUntil = now.addingTimeInterval(300)
             latchHosts = hosts
-            nextCanary = now.addingTimeInterval(60)
+            nextCanary = now.addingTimeInterval(20)       // the first look is early: a network hiccup is over by then
             silences.removeAll()
             Log.w("hellos sent with fake packets go unanswered on \(hosts.count) sites at once — the provider's strict mode. For up to 5 minutes \(fallback?.spec ?? "-") goes first")
         }
@@ -234,7 +235,6 @@ final class Server {
         case .silent:
             break
         }
-        if mainFirst { noteMain(silent: true, host: host) }
         setDead("\(ip):\(port)", true)                    // in strict mode the address is blocked for a while now
         let (fd, ip2): (Int32, String)
         do { (fd, ip2) = try reconnect() } catch {
@@ -248,7 +248,9 @@ final class Server {
         rec["retry"] = second.spec
         modeLock.lock(); retried += 1; modeLock.unlock()
         mode = try desyncSend(up: up, data: data, st: second, inj: inj, dst: ip2, dport: port)
-        if !mainFirst, waitReply(up: up, client: c, timeout: cfg.helloWait) == .answered { noteFallbackBad(host) }
+        if waitReply(up: up, client: c, timeout: cfg.helloWait) == .answered, hasData(up) {
+            if mainFirst { noteMain(silent: true, host: host) } else { noteFallbackBad(host) }
+        }
         return mode
     }
 

@@ -10,7 +10,7 @@ let proxyBase = "http://127.0.0.1:1080"
 
 /// Version of the menu app. The service has its own version (engineVersion) and is reinstalled only
 /// when that one changes.
-let appVersion = "1.6.0"
+let appVersion = "1.6.2"
 
 /// Ways of getting through tried by «Подобрать настройки», most dependable first. The list is kept short on
 /// purpose: every attempt that the provider's filter sees through can make it block the address for a while.
@@ -334,6 +334,7 @@ final class Model: ObservableObject {
                 self.status = s
                 self.statusLoaded = true
                 self.ensureHelperGroups()
+                self.autostartOnce()
             }
         }.resume()
     }
@@ -376,6 +377,7 @@ final class Model: ObservableObject {
     /// The menu was opened: bring everything up to date, and re-check the sites if the last check is old.
     func popoverOpened() {
         popoverVisible = true
+        if !isPreview { launchAtLogin = SMAppService.mainApp.status == .enabled }   // may have changed in System Settings
         guard !isPreview else { return }
         refresh()
         loadGroups()
@@ -449,12 +451,40 @@ final class Model: ObservableObject {
     }
 
     func toggleLaunchAtLogin(_ on: Bool) {
+        UserDefaults.standard.set(true, forKey: autostartKey)
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
         } catch {
-            say("Не получилось изменить автозапуск: \(error.localizedDescription)", error: true)
+            if !on || SMAppService.mainApp.status != .requiresApproval {
+                say("Не получилось изменить автозапуск: \(error.localizedDescription)", error: true)
+            }
+        }
+        // switched off in System Settings: only the user can switch it back on, and only there
+        if on && SMAppService.mainApp.status == .requiresApproval {
+            say("Автозапуск выключен в настройках macOS. Включите «Пропуск» в открывшемся окне.", error: true)
+            SMAppService.openSystemSettingsLoginItems()
         }
         launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    private let autostartKey = "autostartDecided"
+    private var autostartTried = false
+
+    /// The icon starts at login by default. This is done once, when the service is there; after that only
+    /// the checkbox in the menu and System Settings decide.
+    private func autostartOnce() {
+        guard !isPreview, status != nil, !autostartTried else { return }
+        autostartTried = true
+        guard !UserDefaults.standard.bool(forKey: autostartKey) else { return }
+        // a copy started from the disk image or a build folder must not become the login item
+        let path = Bundle.main.bundlePath
+        guard path.hasPrefix("/Applications/") || path.hasPrefix(NSHomeDirectory() + "/Applications/") else { return }
+        let item = SMAppService.mainApp
+        if item.status == .notRegistered || item.status == .notFound {
+            do { try item.register() } catch { NSLog("Propusk: login item: \(error)"); return }
+        }
+        UserDefaults.standard.set(true, forKey: autostartKey)
+        launchAtLogin = item.status == .enabled
     }
 
     // ---- site list ----

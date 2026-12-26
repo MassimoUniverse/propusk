@@ -264,6 +264,12 @@ func waitReply(up: Int32, client: Int32, timeout: Double) -> HelloReply {
     }
 }
 
+/// Is there something to read (as opposed to a close or a reset)? Nothing is consumed.
+func hasData(_ fd: Int32) -> Bool {
+    var b: UInt8 = 0
+    return recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT) > 0
+}
+
 /// Keep a connection open without answering it until the other side gives up (or `max` seconds pass).
 func waitClose(_ fd: Int32, max: Double) {
     let deadline = Date().addingTimeInterval(max)

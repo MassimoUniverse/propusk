@@ -5,9 +5,13 @@ cd "$(dirname "$0")"
 VERSION=$(grep -o 'appVersion = "[^"]*"' app/Model.swift | cut -d'"' -f2)          # the app
 ENGINE_VERSION=$(grep -o 'engineVersion = "[^"]*"' engine/Server.swift | cut -d'"' -f2)   # the service
 B=build
-APP="$B/Propusk.app"
+# macOS does not index folders named *.noindex: otherwise the build copy shows up as a second Propusk
+# in Spotlight and in the list of programs.
+OUT="$B/app.noindex"
+APP="$OUT/Propusk.app"
+STAGE="$B/dmg.noindex"
 DMG="$B/Propusk-$VERSION.dmg"
-rm -rf "$APP" "$B/dmg" "$DMG"
+rm -rf "$APP" "$STAGE" "$DMG"
 mkdir -p "$B/arm64" "$B/x86_64" "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 for arch in arm64 x86_64; do
@@ -57,11 +61,11 @@ codesign --force --sign - "$APP"
 codesign --verify --deep "$APP" && echo "signed (ad-hoc)"
 
 # DMG: app + Applications shortcut + short instructions
-mkdir -p "$B/dmg"
-cp -R "$APP" "$B/dmg/"
-ln -s /Applications "$B/dmg/Applications"
-cp resources/README-dmg.txt "$B/dmg/Как установить.txt"
-hdiutil create -volname "Пропуск $VERSION" -srcfolder "$B/dmg" -ov -format UDZO "$DMG" >/dev/null 2>&1
-rm -rf "$B/dmg"
+mkdir -p "$STAGE"
+cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+cp resources/README-dmg.txt "$STAGE/Как установить.txt"
+hdiutil create -volname "Пропуск $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null 2>&1
+rm -rf "$STAGE"
 ls -la "$DMG"
 echo "done: $APP, $DMG (app $VERSION, service $ENGINE_VERSION)"

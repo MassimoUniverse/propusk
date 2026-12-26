@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 @main
@@ -8,6 +9,13 @@ enum Main {
         if let i = a.firstIndex(of: "--snapshot"), a.count > i + 2 {
             // developer aid: draw the menu in a sample state to a PNG and exit
             Snapshot.render(state: a[i + 1], to: a[i + 2], dark: a.contains("--dark"), expanded: a.contains("--expanded"))
+            return
+        }
+        if a.contains("--login-item") {
+            // developer aid: print the state of "start at login" and exit
+            let names: [SMAppService.Status: String] = [.enabled: "enabled", .notRegistered: "not registered",
+                                                        .requiresApproval: "switched off in System Settings", .notFound: "not found"]
+            print(names[SMAppService.mainApp.status] ?? "unknown")
             return
         }
         PropuskApp.main()
