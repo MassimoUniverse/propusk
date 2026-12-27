@@ -70,3 +70,5 @@ dolphin-anty-cdn.com
 sockets.anty-prod.com
 cdn.anty-stage.com
 geo.anty-proxy-checker.com
+dolphin-anty-mirror3.com
+antynewtraffic.ru

@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-let engineVersion = "1.6.2"
+let engineVersion = "1.6.3"
 
 struct Config {
     var listen = "127.0.0.1"
@@ -136,6 +136,7 @@ final class Server {
     private var latchHosts = Set<String>()                // the sites whose silence switched strict mode on
     private var nextCanary = Date.distantPast             // when to try the main strategy again on one of them
     private(set) var held = 0, retried = 0
+    private let silent = SilentAddresses()
 
     init(_ cfg: Config) throws {
         self.cfg = cfg
@@ -264,7 +265,8 @@ final class Server {
         deadLock.lock(); dead[key] = yes ? Date().addingTimeInterval(600) : nil; deadLock.unlock()
     }
 
-    func connectUpstream(_ host: String, _ port: UInt16, pins: [String], listed: Bool) throws -> (Int32, String) {
+    /// `anyway`: also to an address that has stopped answering (see SilentAddresses).
+    func connectUpstream(_ host: String, _ port: UInt16, pins: [String], listed: Bool, anyway: Bool = false) throws -> (Int32, String) {
         var ips = [String]()
         for p in pins { ips += isIPv4(p) ? [p] : resolver.resolve(p, allowSystem: false) }
         if pins.isEmpty { ips += resolver.resolve(host, allowSystem: !listed).shuffled() }
@@ -274,6 +276,10 @@ final class Server {
         let alive = ips.filter { !isDead("\($0):\(port)") }
         var last: Error = NetError.timeout
         for ip in (alive.isEmpty ? ips : alive).prefix(3) {
+            if !anyway && !silent.admits("\(ip):\(port)") {
+                last = NetError(description: "\(ip) does not answer")
+                continue
+            }
             do {
                 let fd = try tcpConnect(ip, port, timeout: cfg.connectTimeout)
                 setDead("\(ip):\(port)", false)
@@ -284,7 +290,7 @@ final class Server {
                 Log.d("connect \(host) (\(ip)):\(port) failed: \(e)")
             }
         }
-        if !pins.isEmpty { return try connectUpstream(host, port, pins: [], listed: listed) }
+        if !pins.isEmpty { return try connectUpstream(host, port, pins: [], listed: listed, anyway: anyway) }
         throw last
     }
 
@@ -431,7 +437,7 @@ final class Server {
             "domains": hostlist.proxyDomains.count,
             "fallback": fallback?.spec ?? "",
             "strict_left": strictLeft,
-            "held": held, "retried": retried,
+            "held": held, "retried": retried, "silent": silent.count, "refused": silent.refused,
             "hostlist": cfg.hostlist ?? "",
             "pid": Int(getpid()),
             "fds": openDescriptors(),
@@ -564,8 +570,9 @@ final class Server {
                 return
             }
             let tc = Date()
+            let forced = !(user ?? "").isEmpty                    // «Подобрать» and the like: measured as it is
             do {
-                let (fd, ip) = try connectUpstream(host, port, pins: entry?.pins ?? [], listed: entry != nil)
+                let (fd, ip) = try connectUpstream(host, port, pins: entry?.pins ?? [], listed: entry != nil, anyway: forced)
                 up = fd
                 rec["ip"] = ip
                 if let cap = capture, let sec = entry?.section, (user ?? "").isEmpty,
@@ -581,19 +588,19 @@ final class Server {
             }
             reply(true, up)
             let data = early.isEmpty ? readFirst(c) : early
-            let forced = !(user ?? "").isEmpty
             if !data.isEmpty {
                 var ip = rec["ip"] as! String
                 let pins = entry?.pins ?? [], listed = entry != nil
                 // strategies forced by «Подобрать» are measured as they are, without a second try
                 let mode = try sendHello(up: &up, client: c, data: data, main: strat, host: host, ip: &ip, port: port,
                                          retry: !forced && listed, rec: &rec) {
-                    try self.connectUpstream(host, port, pins: pins, listed: listed)
+                    try self.connectUpstream(host, port, pins: pins, listed: listed, anyway: true)
                 }
                 rec["mode"] = mode
                 if mode == "desync" { stats.addDesync() }
             }
-            let (u, d, err) = relay(c, up)
+            let key = "\(rec["ip"] as? String ?? ""):\(port)"
+            let (u, d, err) = relay(c, up, onAnswer: { self.silent.answered(key) })
             rec["up"] = u + data.count
             rec["down"] = d
             if !err.isEmpty { rec["error"] = err }
@@ -601,6 +608,7 @@ final class Server {
             // (not for strategies forced by «Подобрать»: a failing candidate says nothing about the IP)
             if d == 0 && !data.isEmpty && !strat.none && !forced && Date().timeIntervalSince(t0) > 3, let ip = rec["ip"] as? String {
                 setDead("\(ip):\(port)", true)
+                if data[0] == 0x16 { silent.silent(key, start: tc) }
                 Log.i("no reply from \(ip) for \(host), avoiding it for 10 min")
             }
         } catch {
@@ -655,7 +663,7 @@ final class Server {
         if entry != nil {
             strat = entry?.strategy ?? defaultStrategy
         } else if let o = owner, let h = host, info?.kind == "tls" {
-            if cap.autoDesync(h) {
+            if cap.autoDesync(h, ip: orig.ip) {
                 strat = o.0.strategy ?? defaultStrategy
                 via = o.0.via
                 auto = "desync"
@@ -679,33 +687,43 @@ final class Server {
             }
             strat = (try? Strategy("none"))!                      // plain HTTP to the same host is harmless
         }
+        var key = ""                                              // the address that has to answer, if it is a direct one
         do {
             if let via = via {
                 up = try via.open(to: host ?? orig.ip, orig.port, resolver: resolver, timeout: cfg.connectTimeout + 4)
                 if !data.isEmpty { try sendAll(up, data) }
                 line += " mode=tunnel"
             } else {
-                up = try tcpConnect(orig.ip, orig.port, timeout: cfg.connectTimeout + 2)
+                var ip = orig.ip
+                if info?.kind != "tls" || silent.admits("\(orig.ip):\(orig.port)") {
+                    up = try tcpConnect(orig.ip, orig.port, timeout: cfg.connectTimeout + 2)
+                } else if let h = host, let e = entry {
+                    (up, ip) = try connectUpstream(h, orig.port, pins: e.pins, listed: true)
+                } else {
+                    throw NetError(description: "refused: does not answer")
+                }
                 if !data.isEmpty {
-                    var ip = orig.ip
                     let mode = try sendHello(up: &up, client: c, data: data, main: strat, host: host ?? orig.ip, ip: &ip,
                                              port: orig.port, retry: entry != nil || auto == "desync", rec: &rec) {
                         // the program asked for this very address, but for a listed site any of its addresses will do
-                        if let h = host, let e = entry { return try self.connectUpstream(h, orig.port, pins: e.pins, listed: true) }
+                        if let h = host, let e = entry { return try self.connectUpstream(h, orig.port, pins: e.pins, listed: true, anyway: true) }
                         return (try tcpConnect(orig.ip, orig.port, timeout: self.cfg.connectTimeout + 2), orig.ip)
                     }
                     line += " mode=\(mode)" + ((rec["retry"] as? String).map { " retry=\($0)" } ?? "")
                     if mode == "desync" { stats.addDesync() }
                 }
+                key = "\(ip):\(orig.port)"
             }
-            let (u, d, e) = relay(c, up, watch: auto != nil && via == nil)
+            let (u, d, e) = relay(c, up, watch: auto != nil && via == nil, onAnswer: { if !key.isEmpty { self.silent.answered(key) } })
+            if d == 0, !key.isEmpty, info?.kind == "tls", Date().timeIntervalSince(t0) > 4 { silent.silent(key, start: t0) }
             line += " up=\(u + data.count) down=\(d)"
             rec["up"] = u + data.count; rec["down"] = d
             if e == "noreply" || e == "stall", let h = host, auto != nil {
                 cap.autoFailed(h, withDesync: auto == "desync", how: e, bytes: d)
                 err = e
-            } else if !e.isEmpty {
-                err = e
+            } else {
+                if auto == "desync", via == nil, d > 0, rec["retry"] == nil, let h = host { cap.autoWorked(h, ip: orig.ip) }
+                if !e.isEmpty { err = e }
             }
         } catch {
             err = "\(error)"

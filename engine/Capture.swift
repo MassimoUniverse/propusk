@@ -193,7 +193,10 @@ final class Capture {
     private var tick = 0
     /// Hosts outside the hostlist that a captured program talks to: sent as is until a connection dies the
     /// DPI way, then switched to the program's strategy (and back, if the strategy is what breaks them).
-    struct AutoHost { var desync: Bool; var flips: Int; var seen: Double }
+    /// `proven`: the strategy was answered there. Such a host stays with it — silence then means that the server is
+    /// down or out of reach for a while, not that the strategy is wrong — and new hosts on the same address start
+    /// with it too.
+    struct AutoHost { var desync: Bool; var flips: Int; var seen: Double; var proven = false; var ip = "" }
     private var autoHosts = [String: AutoHost]()
     private var resolvedNames = ""                    // what resolveDomains was last asked to cover
 
@@ -212,7 +215,8 @@ final class Capture {
         let cutoff = Date().timeIntervalSince1970 - 30 * 86400
         for (h, v) in js["auto_hosts"] as? [String: [String: Any]] ?? [:] {
             guard let d = v["desync"] as? Bool, let t = v["seen"] as? Double, t > cutoff else { continue }
-            autoHosts[h] = AutoHost(desync: d, flips: v["flips"] as? Int ?? 0, seen: t)
+            autoHosts[h] = AutoHost(desync: d, flips: v["flips"] as? Int ?? 0, seen: t,
+                                    proven: v["proven"] as? Bool ?? false, ip: v["ip"] as? String ?? "")
         }
         for (ip, v) in js["learned"] as? [String: [String: Any]] ?? [:] {
             guard let sec = v["section"] as? String, let t = v["seen"] as? Double, t > cutoff, isPublicIPv4(ip) else { continue }
@@ -225,7 +229,7 @@ final class Capture {
         lock.lock()
         let js: [String: Any] = [
             "seen_apps": Array(seenApps).sorted(),
-            "auto_hosts": autoHosts.mapValues { ["desync": $0.desync, "flips": $0.flips, "seen": $0.seen] as [String: Any] },
+            "auto_hosts": autoHosts.mapValues { ["desync": $0.desync, "flips": $0.flips, "seen": $0.seen, "proven": $0.proven, "ip": $0.ip] as [String: Any] },
             "learned": learned.mapValues { l -> [String: Any] in
                 var d: [String: Any] = ["section": l.section, "seen": l.seen]
                 if let h = l.host { d["host"] = h }
@@ -332,9 +336,21 @@ final class Capture {
     }
 
     // ---- hosts outside the hostlist ----
-    func autoDesync(_ host: String) -> Bool {
+    func autoDesync(_ host: String, ip: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        return autoHosts[host]?.desync ?? false
+        if let h = autoHosts[host] { return h.desync }
+        return autoHosts.values.contains { $0.proven && $0.ip == ip }
+    }
+
+    /// The program's strategy was answered on `host`.
+    func autoWorked(_ host: String, ip: String) {
+        lock.lock(); defer { lock.unlock() }
+        var h = autoHosts[host] ?? AutoHost(desync: true, flips: 0, seen: 0)
+        let now = Date().timeIntervalSince1970
+        if h.desync && h.proven && h.ip == ip && now - h.seen < 86400 { return }
+        h.desync = true; h.proven = true; h.ip = ip; h.seen = now
+        autoHosts[host] = h
+        dirty = true
     }
 
     /// A connection to `host` died the way the DPI kills them (`how`: noreply / stall) while it was sent
@@ -344,7 +360,7 @@ final class Capture {
         var h = autoHosts[host] ?? AutoHost(desync: false, flips: 0, seen: 0)
         h.seen = Date().timeIntervalSince1970
         let before = h.desync
-        if h.flips < 3 && h.desync == withDesync {
+        if h.flips < 3 && h.desync == withDesync && !(h.proven && how == "noreply") {
             h.desync = !withDesync
             h.flips += 1
         }

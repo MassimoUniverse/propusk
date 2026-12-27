@@ -10,7 +10,7 @@ let proxyBase = "http://127.0.0.1:1080"
 
 /// Version of the menu app. The service has its own version (engineVersion) and is reinstalled only
 /// when that one changes.
-let appVersion = "1.6.2"
+let appVersion = "1.6.3"
 
 /// Ways of getting through tried by «Подобрать настройки», most dependable first. The list is kept short on
 /// purpose: every attempt that the provider's filter sees through can make it block the address for a while.
@@ -361,8 +361,11 @@ final class Model: ObservableObject {
             }
             var seen = Set<String>(), out = [RecentItem]()
             for r in rows.reversed() {
-                guard let host = r["host"] as? String, !host.isEmpty, r["strategy"] as? String != "none" || r["app"] != nil,
-                      seen.insert(host).inserted else { continue }
+                guard let host = r["host"] as? String, !host.isEmpty, r["strategy"] as? String != "none" || r["app"] != nil else { continue }
+                // The program itself dropped the request before an answer could come (it asks several servers at
+                // once and keeps the fastest): says nothing about the site.
+                if r["down"] as? Int == 0, r["error"] == nil, r["ms"] as? Int ?? 0 < 2000 { continue }
+                guard seen.insert(host).inserted else { continue }
                 // opened = the server answered; a connection the browser dropped half-way still counts
                 let err = r["error"] as? String ?? ""
                 let ok = (r["down"] as? Int ?? 0) > 0 && err != "stall" && err != "noreply"

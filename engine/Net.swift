@@ -290,7 +290,8 @@ func waitClose(_ fd: Int32, max: Double) {
 /// With `watch` (a TLS connection sent as is), two ways the DPI kills connections are reported instead of
 /// waited out: "noreply" — the server never answered the ClientHello; "stall" — the server's stream stopped
 /// in the middle of a TLS record (the "freezes after 16 KB" throttling).
-func relay(_ a: Int32, _ b: Int32, idle: Int32 = 900, watch: Bool = false) -> (Int, Int, String) {
+/// `onAnswer` is called once, with the first bytes from `b`.
+func relay(_ a: Int32, _ b: Int32, idle: Int32 = 900, watch: Bool = false, onAnswer: (() -> Void)? = nil) -> (Int, Int, String) {
     var fds = [pollfd(fd: a, events: Int16(POLLIN), revents: 0),
                pollfd(fd: b, events: Int16(POLLIN), revents: 0)]
     var open = [true, true]
@@ -332,6 +333,7 @@ func relay(_ a: Int32, _ b: Int32, idle: Int32 = 900, watch: Bool = false) -> (I
                 shutdown(dst, SHUT_WR)
                 continue
             }
+            if i == 1 && count[1] == 0 { onAnswer?() }
             if watch {
                 lastAny = Date()
                 if i == 1 { lastDown = lastAny; tls.feed(UnsafeRawPointer(buf), n) }
